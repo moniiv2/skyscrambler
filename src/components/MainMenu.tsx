@@ -7,8 +7,10 @@ import {
   Mic,
   Keyboard,
   Trophy,
+  Palette,
 } from 'lucide-react';
 import { DIFFICULTY_LIST } from '../config/difficulties';
+import { PLANE_SKINS_BY_ID } from '../config/skins';
 import { loadHighScore } from '../game/engine';
 import { drawCloudSprite, drawEnemySprite, drawPlayerSprite } from '../game/pixelSprites';
 import {
@@ -16,8 +18,10 @@ import {
   ControlMode,
   DifficultyId,
   MicStatus,
+  PlayerProgress,
   ThemeMode,
 } from '../types/game';
+import { CoinBadge } from './CoinBadge';
 import { PixelPlaneLogo } from './PixelPlaneLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SoundControls } from './SoundControls';
@@ -42,7 +46,9 @@ interface MainMenuProps {
   onAudioChange: (partial: Partial<AudioSettings>) => void;
   onToggleMute: () => void;
   onOpenHowToPlay: () => void;
+  onOpenShop: () => void;
   onStartGame: () => void;
+  progress: PlayerProgress;
 }
 
 export const MainMenu: React.FC<MainMenuProps> = ({
@@ -64,10 +70,13 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   onAudioChange,
   onToggleMute,
   onOpenHowToPlay,
+  onOpenShop,
   onStartGame,
+  progress,
 }) => {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [starting, setStarting] = useState(false);
+  const equippedSkin = PLANE_SKINS_BY_ID[progress.equippedSkin] ?? PLANE_SKINS_BY_ID.classic;
 
   // Live animated pixel-art sky banner on menu
   useEffect(() => {
@@ -112,7 +121,15 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       const propFrame = Math.floor(t * 16);
       const playerY = 74 + Math.sin(t * 2.6) * 14;
       const enemyY = 48 + Math.cos(t * 2.1) * 16;
-      drawPlayerSprite(ctx, 56, playerY, 3, propFrame, Math.cos(t * 2.6) * 0.08);
+      drawPlayerSprite(
+        ctx,
+        56,
+        playerY,
+        3,
+        propFrame,
+        Math.cos(t * 2.6) * 0.08,
+        progress.equippedSkin
+      );
       drawEnemySprite(ctx, 300, enemyY, 3, propFrame, Math.sin(t * 2.1) * 0.06);
 
       rafId = window.requestAnimationFrame(renderPreview);
@@ -120,7 +137,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
     rafId = window.requestAnimationFrame(renderPreview);
     return () => window.cancelAnimationFrame(rafId);
-  }, [theme]);
+  }, [theme, progress.equippedSkin]);
 
   const handlePlayClick = async () => {
     if (starting) return;
@@ -242,7 +259,18 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               </p>
             </div>
 
-            {/* Primary Play CTA */}
+            {/* Equipped Skin & Coin Balance Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-2 border-slate-900 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-xs">
+              <div className="text-slate-700 dark:text-slate-300">
+                Plane:{' '}
+                <span className="font-bold text-slate-900 dark:text-white">
+                  {equippedSkin.name}
+                </span>
+              </div>
+              <CoinBadge coins={progress.coins} label="Balance:" />
+            </div>
+
+            {/* Primary Play & Shop CTAs */}
             <div className="pt-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               <button
                 type="button"
@@ -252,6 +280,15 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               >
                 <Play className="w-6 h-6 fill-current" />
                 <span>{starting ? 'Starting Engines...' : 'Play SkyScrambler'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenShop}
+                className="arcade-btn flex items-center justify-center gap-2 px-5 py-4 bg-amber-300 hover:bg-amber-200 text-slate-950 font-arcade text-xl font-bold whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Palette className="w-5 h-5" />
+                <span>Shop Skins</span>
               </button>
             </div>
           </section>

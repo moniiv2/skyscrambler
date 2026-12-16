@@ -26,14 +26,27 @@ export function saveSensitivity(value: number): void {
   }
 }
 
+export interface VoiceDiagnostics {
+  status: MicStatus;
+  audioContextState: string;
+  sampleRate: number | null;
+  trackState: string;
+  sensitivity: number;
+  rms: number;
+  smoothedRms: number;
+  enterThreshold: number;
+  exitThreshold: number;
+  active: boolean;
+  liftIntensity: number;
+}
+
 /**
  * Local-only Web Audio API Voice Activity Detector (VAD).
- * - Uses DC-removed RMS over a 2048-sample rolling window (~42ms).
- * - Filters sub-80Hz rumble and >4kHz hiss to isolate humming & speech.
- * - Uses dual-threshold hysteresis (enter vs. exit) + short hangover to eliminate flicker
- *   while allowing instant stop-and-start humming transitions.
- * - Connects analyser -> silentGain(0) -> destination so Safari/iOS/Chromium never stall
- *   pulling microphone audio after periods of silence.
+ * - Creates/resumes AudioContext synchronously inside user gestures for iOS & macOS Safari.
+ * - Uses a low-latency 1024-sample rolling window (~21ms @ 48kHz) with DC removal.
+ * - Isolates voice/humming frequencies (85Hz - 3800Hz) to reject room rumble & hiss.
+ * - Uses dual-threshold hysteresis + micro-hangover (55ms) for instant onset & clean release.
+ * - Guarantees any active voice detection yields net upward lift (0.80..1.00) matching the meter.
  * - Never records, stores, or transmits microphone audio.
  */
 export class VoiceDetector {
@@ -52,13 +65,20 @@ export class VoiceDetector {
   private sensitivity = loadSensitivity(); // 10..100 (higher = lower activation threshold)
 
   // VAD state
+  private lastRms = 0;
   private smoothedRms = 0;
-  private ambientFloor = 0.004;
+  private ambientFloor = 0.0025;
   private voiceActive = false;
   private hangoverUntil = 0;
   private lastSampleTime = 0;
   private resumeInFlight = false;
   private requestInFlight: Promise<boolean> | null = null;
+  private latestReading: VoiceReading = {
+    rawLevel: 0,
+    threshold: 0.25,
+    liftIntensity: 0,
+    active: false,
+  };
 
   private listeners = new Set<(status: MicStatus, errorMessage: string) => void>();
   private lifecycleBound = false;
@@ -67,12 +87,21 @@ export class VoiceDetector {
     this.bindLifecycleListeners();
   }
 
+  private getAudioContextConstructor(): typeof AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    return (
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
+      null
+    );
+  }
+
   private bindLifecycleListeners(): void {
     if (typeof window === 'undefined' || this.lifecycleBound) return;
     this.lifecycleBound = true;
 
     const handleResumeCheck = () => {
-      if (this.status === 'listening') {
+      if (this.status === 'listening' || this.audioCtx) {
         void this.ensureRunning();
       }
     };
@@ -84,11 +113,48 @@ export class VoiceDetector {
     });
     window.addEventListener('focus', handleResumeCheck);
     window.addEventListener('pageshow', handleResumeCheck);
-    window.addEventListener('pagehide', () => {
-      // Only suspend/keep clean; full stop happens on unload or mode switch
-    });
+    window.addEventListener('touchstart', handleResumeCheck, { passive: true });
+    window.addEventListener('pointerdown', handleResumeCheck, { passive: true });
     window.addEventListener('beforeunload', () => {
       this.stop();
+    });
+
+    if (import.meta.env.DEV) {
+      (window as unknown as { __SKY_VOICE_DEBUG__?: () => VoiceDiagnostics }).__SKY_VOICE_DEBUG__ =
+        () => this.getDiagnostics();
+    }
+  }
+
+  /**
+   * Synchronously prepares or resumes the AudioContext inside a user gesture handler
+   * so iOS Safari and macOS Safari unlock Web Audio before async getUserMedia awaits.
+   */
+  public unlockFromGesture(): void {
+    const AudioCtx = this.getAudioContextConstructor();
+    if (!AudioCtx) return;
+
+    if (!this.audioCtx || this.audioCtx.state === 'closed') {
+      try {
+        this.audioCtx = new AudioCtx({ latencyHint: 'interactive' });
+      } catch {
+        this.audioCtx = new AudioCtx();
+      }
+      this.attachContextListeners(this.audioCtx);
+    }
+
+    const state = this.audioCtx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
+      this.audioCtx.resume().catch(() => {});
+    }
+  }
+
+  private attachContextListeners(ctx: AudioContext): void {
+    ctx.addEventListener('statechange', () => {
+      if (this.audioCtx !== ctx) return;
+      const st = ctx.state as string;
+      if ((st === 'suspended' || st === 'interrupted') && this.status === 'listening' && !document.hidden) {
+        void this.ensureRunning();
+      }
     });
   }
 
@@ -124,6 +190,28 @@ export class VoiceDetector {
     saveSensitivity(this.sensitivity);
   }
 
+  public getLatestReading(): VoiceReading {
+    return this.latestReading;
+  }
+
+  public getDiagnostics(): VoiceDiagnostics {
+    const { enter, exit } = this.getThresholds();
+    const track = this.stream?.getAudioTracks()[0];
+    return {
+      status: this.status,
+      audioContextState: this.audioCtx ? (this.audioCtx.state as string) : 'none',
+      sampleRate: this.audioCtx ? this.audioCtx.sampleRate : null,
+      trackState: track ? `${track.readyState}/${track.enabled ? 'enabled' : 'muted'}` : 'none',
+      sensitivity: this.sensitivity,
+      rms: Number(this.lastRms.toFixed(5)),
+      smoothedRms: Number(this.smoothedRms.toFixed(5)),
+      enterThreshold: Number(enter.toFixed(5)),
+      exitThreshold: Number(exit.toFixed(5)),
+      active: this.voiceActive,
+      liftIntensity: Number(this.latestReading.liftIntensity.toFixed(3)),
+    };
+  }
+
   public isSupported(): boolean {
     if (typeof window === 'undefined') return false;
     return Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
@@ -152,11 +240,11 @@ export class VoiceDetector {
       }
     }
 
-    // Check if OS killed tracks while backgrounded
+    // Check if OS killed tracks while backgrounded on iOS
     if (this.status === 'listening' && this.stream) {
       const liveTrack = this.stream.getAudioTracks().some((t) => t.readyState === 'live');
       if (!liveTrack) {
-        this.cleanupStream();
+        this.cleanupAudioNodesAndStream(false);
         this.setStatus(
           'disconnected',
           'Microphone stream stopped while inactive. Tap Enable Microphone or use Space / Touch.'
@@ -166,6 +254,9 @@ export class VoiceDetector {
   }
 
   public async requestMicrophone(): Promise<boolean> {
+    // Prepare/unlock AudioContext synchronously before any await for iOS/macOS Safari
+    this.unlockFromGesture();
+
     if (this.requestInFlight) {
       return this.requestInFlight;
     }
@@ -206,13 +297,10 @@ export class VoiceDetector {
       return true;
     }
 
-    this.cleanupStream();
+    this.cleanupAudioNodesAndStream(false);
     this.setStatus('requesting', '');
 
     try {
-      // Disable WebRTC noiseSuppression & echoCancellation so steady humming is NOT
-      // treated as background noise and gated out after silence transitions.
-      // Enable autoGainControl so quiet humming on laptop/mobile mics stays audible.
       let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -224,25 +312,42 @@ export class VoiceDetector {
           video: false,
         });
       } catch {
-        // Fallback for browsers rejecting advanced constraint flags
         stream = await navigator.mediaDevices.getUserMedia({
           audio: true,
           video: false,
         });
       }
 
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx({ latencyHint: 'interactive' });
+      // Reuse the gesture-unlocked AudioContext if still valid
+      let ctx = this.audioCtx;
+      if (!ctx || ctx.state === 'closed') {
+        const AudioCtx = this.getAudioContextConstructor();
+        if (!AudioCtx) {
+          stream.getTracks().forEach((t) => t.stop());
+          this.setStatus('unavailable', 'Web Audio API is unavailable in this browser.');
+          return false;
+        }
+        try {
+          ctx = new AudioCtx({ latencyHint: 'interactive' });
+        } catch {
+          ctx = new AudioCtx();
+        }
+        this.attachContextListeners(ctx);
+        this.audioCtx = ctx;
+      }
+
       const ctxState = ctx.state as string;
       if (ctxState === 'suspended' || ctxState === 'interrupted') {
-        await ctx.resume();
+        try {
+          await ctx.resume();
+        } catch {
+          // Will resume on next gesture via unlockFromGesture / ensureRunning
+        }
       }
 
       const source = ctx.createMediaStreamSource(stream);
 
-      // Isolate human voice / humming band (85Hz - 3800Hz), rejecting room rumble & hiss
+      // Isolate human voice / humming band (85Hz - 3800Hz)
       const highPass = ctx.createBiquadFilter();
       highPass.type = 'highpass';
       highPass.frequency.value = 85;
@@ -254,12 +359,12 @@ export class VoiceDetector {
       lowPass.Q.value = 0.7;
 
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.25;
+      analyser.fftSize = 1024; // ~21ms @ 48kHz for low-latency response
+      analyser.smoothingTimeConstant = 0;
 
-      // Zero-gain sink keeps WebAudio pull-graph alive across silence on Safari/iOS/Chromium
+      // Inaudible non-zero gain keeps WebKit/Safari pull-graph active across silence
       const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
+      silentGain.gain.value = 0.00001;
 
       source.connect(highPass);
       highPass.connect(lowPass);
@@ -268,7 +373,6 @@ export class VoiceDetector {
       silentGain.connect(ctx.destination);
 
       this.stream = stream;
-      this.audioCtx = ctx;
       this.source = source;
       this.highPass = highPass;
       this.lowPass = lowPass;
@@ -277,24 +381,17 @@ export class VoiceDetector {
       this.floatBuffer = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
       this.byteBuffer = new Uint8Array(new ArrayBuffer(analyser.fftSize));
 
+      this.lastRms = 0;
       this.smoothedRms = 0;
-      this.ambientFloor = 0.004;
+      this.ambientFloor = 0.0025;
       this.voiceActive = false;
       this.hangoverUntil = 0;
       this.lastSampleTime = performance.now();
 
-      ctx.addEventListener('statechange', () => {
-        const st = ctx.state as string;
-        if ((st === 'suspended' || st === 'interrupted') && this.status === 'listening' && !document.hidden) {
-          void this.ensureRunning();
-        }
-      });
-
       stream.getAudioTracks().forEach((track) => {
         track.addEventListener('ended', () => {
-          // Only handle if this stream is still the active one
           if (this.stream !== stream) return;
-          this.cleanupStream();
+          this.cleanupAudioNodesAndStream(false);
           this.setStatus(
             'disconnected',
             'Microphone disconnected. Reconnect your mic or use Space / Touch to keep flying.'
@@ -305,7 +402,7 @@ export class VoiceDetector {
       this.setStatus('listening', '');
       return true;
     } catch (err: unknown) {
-      this.cleanupStream();
+      this.cleanupAudioNodesAndStream(true);
       const name = err instanceof DOMException ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
         this.setStatus(
@@ -333,11 +430,11 @@ export class VoiceDetector {
   }
 
   public stop(): void {
-    this.cleanupStream();
+    this.cleanupAudioNodesAndStream(true);
     this.setStatus('idle', '');
   }
 
-  private cleanupStream(): void {
+  private cleanupAudioNodesAndStream(closeContext: boolean): void {
     const disconnectNode = (node: AudioNode | null) => {
       if (!node) return;
       try {
@@ -363,37 +460,46 @@ export class VoiceDetector {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;
     }
-    if (this.audioCtx) {
+
+    if (closeContext && this.audioCtx) {
       this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
     }
 
     this.floatBuffer = null;
     this.byteBuffer = null;
+    this.lastRms = 0;
     this.smoothedRms = 0;
-    this.ambientFloor = 0.004;
+    this.ambientFloor = 0.0025;
     this.voiceActive = false;
     this.hangoverUntil = 0;
+    this.latestReading = {
+      rawLevel: 0,
+      threshold: 0.25,
+      liftIntensity: 0,
+      active: false,
+    };
   }
 
   /**
    * Maps sensitivity slider (10..100) to enter/exit RMS thresholds.
-   * Calibration supports quiet humming (~0.007–0.015 RMS) up to loud environments (~0.050 RMS).
+   * Tuned for iOS/macOS Safari microphones as well as desktop Chrome mics:
+   * - 10% (noisy room): ~0.032 enter
+   * - 60% (default): ~0.0094 enter (detects quiet humming cleanly)
+   * - 100% (quiet room): ~0.0035 enter
    */
   private getThresholds(): { enter: number; exit: number; sensNorm: number } {
     const sensNorm = (this.sensitivity - 10) / 90; // 0..1
-    // Exponential curve gives crisp control at low & high sensitivity
-    const baseEnter = 0.052 * Math.pow(0.11, sensNorm); // ~0.052 at 10% down to ~0.0057 at 100%
-    // Bounded ambient noise guard prevents steady room hum from triggering while never locking out speech
-    const adaptiveGuard = Math.min(baseEnter * 0.45, this.ambientFloor * 1.45);
-    const enter = Math.max(baseEnter, baseEnter * 0.65 + adaptiveGuard);
-    const exit = enter * 0.66; // Hysteresis prevents flickering near threshold
+    const baseEnter = 0.032 * Math.pow(0.11, sensNorm);
+    const adaptiveGuard = Math.min(baseEnter * 0.35, this.ambientFloor * 1.35);
+    const enter = Math.max(baseEnter, baseEnter * 0.72 + adaptiveGuard);
+    const exit = enter * 0.62;
     return { enter, exit, sensNorm };
   }
 
   /**
    * Samples real-time voice amplitude & computes climb intensity.
-   * Continuously runs across silence & sound transitions with zero gating lockouts.
+   * Runs continuously across silence & sound transitions with instant onset and zero gating lockouts.
    */
   public sample(): VoiceReading {
     const now = performance.now();
@@ -401,28 +507,28 @@ export class VoiceDetector {
     this.lastSampleTime = now;
 
     const { enter, exit, sensNorm } = this.getThresholds();
-    // Scale RMS non-linearly for a readable visual meter (quiet humming visibly registers)
-    const toMeterScale = (rmsVal: number) => Math.min(1, Math.pow(rmsVal * 8.5, 0.72));
+    const toMeterScale = (rmsVal: number) => Math.min(1, Math.pow(rmsVal * 11.5, 0.7));
     const meterThreshold = Math.min(0.85, Math.max(0.08, toMeterScale(enter)));
 
     if (this.status !== 'listening' || !this.analyser) {
-      this.smoothedRms *= Math.exp(-dt * 12);
+      this.lastRms = 0;
+      this.smoothedRms *= Math.exp(-dt * 16);
       this.voiceActive = false;
-      return {
+      this.latestReading = {
         rawLevel: 0,
         threshold: meterThreshold,
         liftIntensity: 0,
         active: false,
       };
+      return this.latestReading;
     }
 
-    // Attempt recovery if browser suspended/interrupted AudioContext
     const ctxState = this.audioCtx?.state as string | undefined;
     if (ctxState === 'suspended' || ctxState === 'interrupted') {
       void this.ensureRunning();
     }
 
-    // Read time-domain samples & remove any DC offset before computing RMS
+    // Read time-domain samples with DC removal; verify non-zero fallback to byte domain if needed
     let rms = 0;
     if (this.floatBuffer && typeof this.analyser.getFloatTimeDomainData === 'function') {
       this.analyser.getFloatTimeDomainData(this.floatBuffer);
@@ -439,7 +545,9 @@ export class VoiceDetector {
         sumSq += centered * centered;
       }
       rms = Math.sqrt(sumSq / len);
-    } else if (this.byteBuffer) {
+    }
+
+    if (rms === 0 && this.byteBuffer) {
       this.analyser.getByteTimeDomainData(this.byteBuffer);
       const len = this.byteBuffer.length;
       let mean = 0;
@@ -456,50 +564,54 @@ export class VoiceDetector {
       rms = Math.sqrt(sumSq / len);
     }
 
-    // Frame-rate independent asymmetric smoothing:
-    // Fast attack (~25ms) so re-starting humming reacts immediately;
-    // Controlled release (~120ms) so silence drops plane naturally without jitter.
-    const attackRate = 1 - Math.exp(-dt * 34);
-    const releaseRate = 1 - Math.exp(-dt * 11);
+    this.lastRms = rms;
+
+    // Fast ~17ms attack for immediate climb response; ~55ms release for clean descent on silence
+    const attackRate = 1 - Math.exp(-dt * 58);
+    const releaseRate = 1 - Math.exp(-dt * 18);
     const alpha = rms > this.smoothedRms ? attackRate : releaseRate;
     this.smoothedRms = this.smoothedRms * (1 - alpha) + rms * alpha;
 
-    // Gently track quiet ambient room floor only when clearly below activation threshold
-    if (!this.voiceActive && rms < enter * 0.75) {
-      const floorRate = rms < this.ambientFloor ? 1 - Math.exp(-dt * 2.5) : 1 - Math.exp(-dt * 0.35);
-      this.ambientFloor = this.ambientFloor * (1 - floorRate) + rms * floorRate;
+    // Track quiet ambient floor conservatively without locking out soft voices
+    if (!this.voiceActive && rms < enter * 0.65) {
+      const floorRate = rms < this.ambientFloor ? 1 - Math.exp(-dt * 2.5) : 1 - Math.exp(-dt * 0.25);
+      this.ambientFloor = Math.min(enter * 0.45, this.ambientFloor * (1 - floorRate) + rms * floorRate);
     }
 
-    // Dual-threshold hysteresis + brief 75ms hangover to bridge micro-pauses in speech
+    // Dual-threshold hysteresis + 55ms hangover
     if (!this.voiceActive) {
-      // Immediate onset if current raw frame or smoothed level crosses enter threshold
-      if (this.smoothedRms >= enter || rms >= enter * 1.15) {
+      if (this.smoothedRms >= enter || rms >= enter * 1.05) {
         this.voiceActive = true;
-        this.hangoverUntil = now + 75;
+        this.hangoverUntil = now + 55;
       }
     } else {
-      if (this.smoothedRms >= exit || rms >= enter) {
-        this.hangoverUntil = now + 75;
+      if (this.smoothedRms >= exit || rms >= exit * 1.05) {
+        this.hangoverUntil = now + 55;
       } else if (now >= this.hangoverUntil) {
         this.voiceActive = false;
       }
     }
 
+    // Any active detection guarantees >= 0.80 liftIntensity so the plane ALWAYS overcomes gravity
+    // and climbs whenever the voice meter indicates Voice Detected.
     let liftIntensity = 0;
     if (this.voiceActive) {
-      const activeEnergy = Math.max(this.smoothedRms, rms * 0.85);
-      const span = Math.max(0.025, 0.14 - sensNorm * 0.08);
+      const activeEnergy = Math.max(this.smoothedRms, rms * 0.9);
+      const span = Math.max(0.018, 0.085 - sensNorm * 0.045);
       const normalizedAbove = Math.max(0, Math.min(1, (activeEnergy - exit) / span));
-      // Gentle perceptual curve so quiet humming gives solid climb (~0.35-0.55) and louder voice climbs faster
-      liftIntensity = 0.34 + Math.pow(normalizedAbove, 0.78) * 0.66;
+      liftIntensity = 0.8 + Math.pow(normalizedAbove, 0.72) * 0.2;
     }
 
-    return {
-      rawLevel: toMeterScale(this.smoothedRms),
+    // Ensure the visual meter level aligns consistently with the active threshold indicator
+    const rawLevel = Math.max(toMeterScale(this.smoothedRms), this.voiceActive ? meterThreshold + 0.04 : 0);
+
+    this.latestReading = {
+      rawLevel: Math.min(1, rawLevel),
       threshold: meterThreshold,
       liftIntensity,
       active: this.voiceActive,
     };
+    return this.latestReading;
   }
 }
 

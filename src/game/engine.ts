@@ -1,6 +1,8 @@
 import { soundEngine } from '../audio/soundEngine';
 import { voiceDetector } from '../audio/voiceDetector';
 import { DIFFICULTIES } from '../config/difficulties';
+import { ECONOMY_CONFIG } from '../config/economy';
+import { PLANE_SKINS_BY_ID } from '../config/skins';
 import {
   ControlMode,
   DifficultyConfig,
@@ -8,15 +10,18 @@ import {
   GamePhase,
   HudSnapshot,
   MissilePattern,
+  PlaneSkinId,
   ThemeMode,
 } from '../types/game';
 import {
   drawBirdSprite,
   drawCloudSprite,
+  drawCoinSprite,
   drawEnemySprite,
   drawMissileSprite,
   drawPlayerSprite,
 } from './pixelSprites';
+import { getDynamicSkyPalette, SkyPaletteFrame } from './skyTheme';
 
 export const STAGE_WIDTH = 960;
 export const STAGE_HEIGHT = 540;
@@ -54,6 +59,18 @@ interface Bird {
   age: number;
   wingTimer: number;
   wingUp: boolean;
+}
+
+interface Coin {
+  id: number;
+  x: number;
+  y: number;
+  baseY: number;
+  speed: number;
+  age: number;
+  spinTimer: number;
+  spinFrame: number;
+  collected: boolean;
 }
 
 interface Particle {
@@ -120,6 +137,7 @@ export class SkyScramblerEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
+  private onCoinCollected?: (amount: number) => void;
 
   private rafId: number | null = null;
   private lastTimestamp = 0;
@@ -128,6 +146,7 @@ export class SkyScramblerEngine {
   private difficulty: DifficultyConfig;
   private theme: ThemeMode;
   private controlMode: ControlMode;
+  private skinId: PlaneSkinId;
   private stageWidth = STAGE_WIDTH;
 
   private phase: GamePhase = 'takeoff';
@@ -183,30 +202,34 @@ export class SkyScramblerEngine {
   private telegraphTargetY = 250;
   private queuedShots: { delay: number; kind: MissilePattern; targetYOffset: number; speedMult: number }[] = [];
 
-  // World & Obstacles
+  // World, Coins & Obstacles
   private scrollX = 0;
   private entityIdSeq = 1;
   private missiles: Missile[] = [];
   private birds: Bird[] = [];
+  private coins: Coin[] = [];
+  private coinCooldown = 2.0;
   private birdCooldown = 3.5;
   private particles: Particle[] = [];
   private floatingTexts: FloatingText[] = [];
   private clouds: Cloud[] = [];
   private stars: Star[] = [];
 
-  // Crash state
+  // Crash & Revive state
   private crashHitGround = false;
   private crashGroundTimer = 0;
   private crashSmokeAccum = 0;
   private shakeTime = 0;
   private shakeIntensity = 0;
   private crashMessage = CRASH_MESSAGES[0];
+  private hasRevivedThisRun = false;
 
-  // Scoring
+  // Scoring & Coins
   private score = 0;
   private highScore = 0;
   private survivalSeconds = 0;
   private missilesDodged = 0;
+  private runCoins = 0;
   private isNewRecord = false;
 
   constructor(
@@ -215,8 +238,10 @@ export class SkyScramblerEngine {
       difficulty: DifficultyId;
       theme: ThemeMode;
       controlMode: ControlMode;
+      skinId?: PlaneSkinId;
       stageWidth?: number;
       onHudUpdate: (snapshot: HudSnapshot) => void;
+      onCoinCollected?: (amount: number) => void;
     }
   ) {
     this.canvas = canvas;
@@ -228,8 +253,10 @@ export class SkyScramblerEngine {
     this.difficulty = DIFFICULTIES[options.difficulty];
     this.theme = options.theme;
     this.controlMode = options.controlMode;
+    this.skinId = options.skinId ?? 'classic';
     this.stageWidth = options.stageWidth ?? STAGE_WIDTH;
     this.onHudUpdate = options.onHudUpdate;
+    this.onCoinCollected = options.onCoinCollected;
 
     this.initBackdrop();
     this.reset();
@@ -237,6 +264,14 @@ export class SkyScramblerEngine {
 
   private get widthScale(): number {
     return this.stageWidth / STAGE_WIDTH;
+  }
+
+  private getSpeedMultiplier(): number {
+    const extra = Math.min(
+      this.difficulty.maxSpeedMultiplier - 1,
+      this.survivalSeconds * this.difficulty.speedRampRate
+    );
+    return 1 + Math.max(0, extra);
   }
 
   private initBackdrop(): void {
@@ -271,6 +306,10 @@ export class SkyScramblerEngine {
 
   public setControlMode(mode: ControlMode): void {
     this.controlMode = mode;
+  }
+
+  public setSkin(skinId: PlaneSkinId): void {
+    this.skinId = skinId;
   }
 
   public setKeyClimb(active: boolean): void {
@@ -328,6 +367,8 @@ export class SkyScramblerEngine {
 
     this.missiles = [];
     this.birds = [];
+    this.coins = [];
+    this.coinCooldown = 1.6;
     this.birdCooldown = this.randomRange(this.difficulty.birdIntervalMin, this.difficulty.birdIntervalMax);
     this.particles = [];
     this.floatingTexts = [];
@@ -339,14 +380,79 @@ export class SkyScramblerEngine {
     this.shakeTime = 0;
     this.shakeIntensity = 0;
     this.crashMessage = CRASH_MESSAGES[Math.floor(Math.random() * CRASH_MESSAGES.length)];
+    this.hasRevivedThisRun = false;
 
     this.score = 0;
     this.highScore = loadHighScore(this.difficulty.id);
     this.survivalSeconds = 0;
     this.missilesDodged = 0;
+    this.runCoins = 0;
     this.isNewRecord = false;
 
     this.emitHud();
+  }
+
+  /**
+   * Restores the plane mid-run after spending coins on the Game Over screen.
+   * Preserves score, survival timer, speed progression, and collected coins.
+   */
+  public revive(): boolean {
+    if (this.phase !== 'gameover' || this.hasRevivedThisRun) {
+      return false;
+    }
+
+    this.hasRevivedThisRun = true;
+    this.phase = 'flight';
+    this.phaseBeforePause = 'flight';
+    this.hearts = Math.min(this.maxHearts, ECONOMY_CONFIG.reviveHeartsRestored);
+    this.invulnTimer = ECONOMY_CONFIG.reviveInvulnSeconds;
+
+    const s = this.widthScale;
+    this.playerX = Math.round(150 * s);
+    this.playerY = 230;
+    this.playerVy = 0;
+    this.playerAngle = 0;
+
+    this.crashHitGround = false;
+    this.crashGroundTimer = 0;
+    this.crashSmokeAccum = 0;
+    this.shakeTime = 0;
+    this.shakeIntensity = 0;
+
+    // Clear active threats so player never takes instant unavoidable damage on revive
+    this.missiles = [];
+    this.birds = [];
+    this.queuedShots = [];
+    this.telegraphTimer = 0;
+    this.campAnchorY = this.playerY;
+    this.campTimer = 0;
+    this.lockOnActive = false;
+    this.attackCooldown = 1.45;
+    this.birdCooldown = Math.max(2.2, this.birdCooldown);
+    this.countdownText = '';
+    this.sceneBanner = 'REVIVED — STAY SHARP!';
+    this.takeoffElapsed = 4.6;
+
+    this.spawnBurst(this.playerX + 27, this.playerY + 16, 26, [
+      '#34D399',
+      '#FACC15',
+      '#38BDF8',
+      '#FFFFFF',
+    ]);
+    this.floatingTexts.push({
+      x: this.playerX + 28,
+      y: this.playerY - 14,
+      text: `+${this.hearts} HEARTS!`,
+      color: '#34D399',
+      life: 1.2,
+    });
+
+    this.lastTimestamp = performance.now();
+    soundEngine.playSfx('revive');
+    soundEngine.startMusic();
+    void voiceDetector.ensureRunning();
+    this.emitHud();
+    return true;
   }
 
   public start(): void {
@@ -396,7 +502,7 @@ export class SkyScramblerEngine {
   }
 
   private update(dt: number): void {
-    // Always keep voice meter responsive even while paused/takeoff
+    // Single per-frame VAD sample feeds both flight physics and visual HUD meter identically
     const voice = voiceDetector.sample();
     this.lastVoiceLevel = voice.rawLevel;
     this.lastVoiceThreshold = voice.threshold;
@@ -448,7 +554,6 @@ export class SkyScramblerEngine {
   private updateTakeoff(dt: number): void {
     this.takeoffElapsed += dt;
 
-    // 3 -> 2 -> 1 countdown (0.0s .. 2.1s)
     const step = Math.floor(this.takeoffElapsed / 0.7);
     if (step !== this.lastCountdownStep && step < 3) {
       this.lastCountdownStep = step;
@@ -456,7 +561,6 @@ export class SkyScramblerEngine {
       soundEngine.playSfx('countdown');
     }
 
-    // Enemy starts rolling & lifts off first (1.6s .. 3.5s)
     if (this.takeoffElapsed >= 1.6) {
       if (!this.enemyTakeoffTriggered) {
         this.enemyTakeoffTriggered = true;
@@ -476,11 +580,9 @@ export class SkyScramblerEngine {
       }
     }
 
-    // Ground begins scrolling faster as player plane revs up
     const rollSpeed = this.takeoffElapsed < 2.6 ? 40 : 210;
     this.scrollWorld(dt, rollSpeed);
 
-    // Player lifts off second (2.7s .. 4.4s)
     if (this.takeoffElapsed >= 2.7) {
       if (!this.playerTakeoffTriggered) {
         this.playerTakeoffTriggered = true;
@@ -500,7 +602,6 @@ export class SkyScramblerEngine {
       }
     }
 
-    // Launch main flight at 4.4s
     if (this.takeoffElapsed >= 4.4) {
       this.phase = 'flight';
       this.countdownText = '';
@@ -524,7 +625,8 @@ export class SkyScramblerEngine {
       }
     }
 
-    this.scrollWorld(dt, 230);
+    const speedMult = this.getSpeedMultiplier();
+    this.scrollWorld(dt, 230 * speedMult);
 
     // Score ticks upward from survival
     this.score += dt * 16 * this.difficulty.scoreMultiplier;
@@ -541,18 +643,26 @@ export class SkyScramblerEngine {
         ? voiceLift
         : 0;
 
+    // Fast-response flight physics:
+    // - Turnaround thrust assist arrests falling momentum within ~240ms when voice starts.
+    // - Releasing voice lets nose pitch over cleanly without sluggish upward float.
     let accelY = this.difficulty.gravity;
     if (effectiveLift > 0) {
-      accelY -= this.difficulty.climbForce * effectiveLift;
+      const turnaroundBoost = this.playerVy > 0 ? 2.85 : 1.0;
+      accelY -= this.difficulty.climbForce * effectiveLift * turnaroundBoost;
     } else if (this.keyDive) {
-      accelY += this.difficulty.gravity * 0.75;
+      accelY += this.difficulty.gravity * 0.9;
+    } else if (this.playerVy < 0) {
+      accelY *= 1.45;
     }
 
     this.playerVy += accelY * dt;
-    this.playerVy = Math.max(-this.difficulty.maxClimbSpeed, Math.min(this.difficulty.maxFallSpeed, this.playerVy));
+    this.playerVy = Math.max(
+      -this.difficulty.maxClimbSpeed,
+      Math.min(this.difficulty.maxFallSpeed, this.playerVy)
+    );
     this.playerY += this.playerVy * dt;
 
-    // Keep player safely inside sky bounds; skimming the ground produces dust sparks without instant cheap death
     const minY = 34;
     const maxY = GROUND_Y - 38;
     if (this.playerY < minY) {
@@ -566,35 +676,29 @@ export class SkyScramblerEngine {
       }
     }
 
-    // Smooth visual pitch angle based on vertical velocity
-    const targetAngle = Math.max(-0.34, Math.min(0.34, (this.playerVy / 320) * 0.34));
-    this.playerAngle += (targetAngle - this.playerAngle) * Math.min(1, dt * 10);
+    // Responsive visual pitch tracking vertical velocity
+    const targetAngle = Math.max(-0.34, Math.min(0.34, (this.playerVy / 300) * 0.34));
+    this.playerAngle += (targetAngle - this.playerAngle) * Math.min(1, dt * 15);
 
-    // Engine trail when climbing
+    // Engine trail colored by active plane skin
     if (effectiveLift > 0.2 && Math.random() < 0.45) {
-      this.spawnParticle(this.playerX - 2, this.playerY + 18, -120, 10, 4, '#F8FAFC', 0.3);
+      const trailColor = PLANE_SKINS_BY_ID[this.skinId]?.trailColor ?? '#F8FAFC';
+      this.spawnParticle(this.playerX - 2, this.playerY + 18, -120 * speedMult, 10, 4, trailColor, 0.3);
     }
 
-    // Update Enemy AI & Attacks
-    this.updateEnemy(dt);
+    this.updateEnemy(dt, speedMult);
+    this.updateMissiles(dt, speedMult);
+    this.updateBirds(dt, speedMult);
+    this.updateCoins(dt, speedMult);
 
-    // Update Missiles
-    this.updateMissiles(dt);
-
-    // Update Birds
-    this.updateBirds(dt);
-
-    // Check Collisions
     if (this.invulnTimer <= 0) {
       this.checkCollisions();
     }
   }
 
-  private updateEnemy(dt: number): void {
-    // 1. Track player predictability / stationary camping
+  private updateEnemy(dt: number, speedMult: number): void {
     const distFromAnchor = Math.abs(this.playerY - this.campAnchorY);
     if (distFromAnchor < 34) {
-      // Ground-hugging or parking triggers faster hunter lock-on
       const groundPenalty = this.playerY >= GROUND_Y - 54 ? 1.5 : 1.0;
       this.campTimer += dt * groundPenalty;
     } else {
@@ -608,10 +712,9 @@ export class SkyScramblerEngine {
       soundEngine.playSfx('warning');
     }
 
-    // Gradual aggression scaling over survival time (capped so game stays fair)
-    const aggression = Math.min(1.28, 1 + this.survivalSeconds / 150);
+    // Coordinated pacing escalation tied smoothly to speedMultiplier
+    const aggression = Math.min(1.32, 0.72 + speedMult * 0.28);
 
-    // 2. Choose & update Enemy Hunter maneuver state
     this.enemyManeuverTimer -= dt;
     if (this.lockOnActive) {
       this.enemyManeuver = 'close';
@@ -632,7 +735,6 @@ export class SkyScramblerEngine {
       }
     }
 
-    // 3. Compute Hunter target coordinates (actively pursues player altitude & closes distance)
     const s = this.widthScale;
     const baseEnemyX = this.difficulty.enemyBaseX * s;
     const minEnemyX = this.difficulty.enemyMinX * s;
@@ -646,10 +748,9 @@ export class SkyScramblerEngine {
     let desiredY = playerFutureY;
 
     if (this.enemyManeuver === 'close') {
-      // Close the gap decisively when player stays put, respecting minimum safe standoff
       const closeX = Math.max(minEnemyX, this.playerX + Math.round(315 * s));
       desiredX = closeX;
-      desiredY = this.playerY; // Lock directly onto player's altitude
+      desiredY = this.playerY;
     } else if (this.enemyManeuver === 'swoop') {
       desiredX = Math.max(minEnemyX + Math.round(40 * s), baseEnemyX - Math.round(115 * s));
       desiredY = playerFutureY + this.swoopOffsetY;
@@ -657,7 +758,6 @@ export class SkyScramblerEngine {
       desiredX = Math.min(maxEnemyX - 20, baseEnemyX + Math.round(55 * s));
       desiredY = playerFutureY + Math.sin(this.survivalSeconds * 2.2) * 55;
     } else {
-      // Active stalking with subtle tactical weave
       const weave = Math.sin(this.survivalSeconds * 1.9) * (this.difficulty.id === 'easy' ? 52 : 34);
       desiredX = baseEnemyX - Math.round(30 * s) + Math.cos(this.survivalSeconds * 1.2) * Math.round(45 * s);
       desiredY = playerFutureY + weave;
@@ -666,7 +766,6 @@ export class SkyScramblerEngine {
     this.enemyTargetX = Math.max(this.playerX + minStandoff, Math.min(maxEnemyX - 10, desiredX));
     this.enemyTargetY = Math.max(48, Math.min(GROUND_Y - 76, desiredY));
 
-    // Smooth velocity-driven pursuit (never teleports or snaps)
     const desiredVx = (this.enemyTargetX - this.enemyX) * (this.difficulty.enemyPursuitGain * 0.9);
     const maxSpeedX = (this.lockOnActive ? 210 : 155) * aggression * (0.75 + 0.25 * s);
     const clampedVx = Math.max(-maxSpeedX, Math.min(maxSpeedX, desiredVx));
@@ -680,7 +779,6 @@ export class SkyScramblerEngine {
     this.enemyX = Math.max(this.playerX + minStandoff, Math.min(maxEnemyX, this.enemyX + this.enemyVx * dt));
     this.enemyY = Math.max(42, Math.min(GROUND_Y - 68, this.enemyY + this.enemyVy * dt));
 
-    // Pitch enemy aircraft nose toward player so its intent is visually readable
     const dxToPlayer = Math.max(120, this.enemyX - this.playerX);
     const dyToPlayer = this.playerY - this.enemyY;
     const aimAngle = Math.max(-0.26, Math.min(0.26, Math.atan2(dyToPlayer, dxToPlayer) * -0.75));
@@ -688,7 +786,6 @@ export class SkyScramblerEngine {
     const targetAngle = aimAngle * 0.65 + bankAngle * 0.35;
     this.enemyAngle += (targetAngle - this.enemyAngle) * Math.min(1, dt * 7);
 
-    // Thruster exhaust trails (brighter & denser when closing in or maneuvering hard)
     const boosting = this.lockOnActive || this.enemyVx < -35 || Math.abs(this.enemyVy) > 105;
     if (Math.random() < (boosting ? 0.8 : 0.38)) {
       this.spawnParticle(
@@ -702,27 +799,24 @@ export class SkyScramblerEngine {
       );
     }
 
-    // 4. Process queued follow-up shots (staggered bursts / pincers)
     for (let i = this.queuedShots.length - 1; i >= 0; i--) {
       this.queuedShots[i].delay -= dt;
       if (this.queuedShots[i].delay <= 0) {
         const shot = this.queuedShots.splice(i, 1)[0];
-        this.spawnMissile(shot.kind, shot.targetYOffset, shot.speedMult);
+        this.spawnMissile(shot.kind, shot.targetYOffset, shot.speedMult, speedMult);
       }
     }
 
-    // 5. Telegraph countdown before launching an attack
     if (this.telegraphTimer > 0) {
       this.telegraphTimer -= dt;
-      // Keep telegraph reticle loosely tracking player until launch
-      this.telegraphTargetY = this.computePredictedPlayerY(1.0);
+      this.telegraphTargetY = this.computePredictedPlayerY(1.0, speedMult);
       if (this.telegraphTimer <= 0) {
-        this.executeStrategicAttack();
-        const intervalScale = 1 / Math.min(1.22, aggression);
+        this.executeStrategicAttack(speedMult);
+        const intervalScale = 1 / Math.min(1.24, 0.72 + speedMult * 0.28);
         const rawMin = this.difficulty.missileIntervalMin * intervalScale;
         const rawMax = this.difficulty.missileIntervalMax * intervalScale;
         const comboRecovery = this.queuedShots.length > 0 ? 0.38 : 0;
-        const campPressure = this.lockOnActive ? 0.8 : 1.0;
+        const campPressure = this.lockOnActive ? 0.82 : 1.0;
         this.attackCooldown = this.randomRange(rawMin, rawMax) * campPressure + comboRecovery;
       }
       return;
@@ -733,64 +827,61 @@ export class SkyScramblerEngine {
       this.telegraphTimer = this.lockOnActive
         ? Math.max(0.32, this.difficulty.telegraphSec * 0.85)
         : this.difficulty.telegraphSec;
-      this.telegraphTargetY = this.computePredictedPlayerY(1.0);
+      this.telegraphTargetY = this.computePredictedPlayerY(1.0, speedMult);
       soundEngine.playSfx('warning');
     }
   }
 
-  private computePredictedPlayerY(speedMult: number): number {
+  private computePredictedPlayerY(speedMult: number, worldSpeedMult: number): number {
     const s = this.widthScale;
     const launchX = Math.max(this.playerX + Math.round(220 * s), this.enemyX - 18);
     const distX = Math.max(120, launchX - (this.playerX + 26));
-    const speed = this.difficulty.missileSpeed * (0.72 + 0.28 * s) * speedMult;
+    const speed = this.difficulty.missileSpeed * worldSpeedMult * (0.72 + 0.28 * s) * speedMult;
     const travelTime = Math.min(1.4, distX / speed);
     const predicted = this.playerY + 16 + this.playerVy * travelTime * this.difficulty.predictionAccuracy;
     return Math.max(36, Math.min(GROUND_Y - 40, predicted));
   }
 
-  private executeStrategicAttack(): void {
+  private executeStrategicAttack(worldSpeedMult: number): void {
     const patterns = this.difficulty.allowedPatterns;
 
-    // If player is camping / stationary, use targeted or bracketing attack to force movement
     if (this.lockOnActive) {
       if (this.difficulty.id === 'easy') {
-        this.spawnMissile('aimed', 0, 1.04);
+        this.spawnMissile('aimed', 0, 1.04, worldSpeedMult);
       } else if (this.difficulty.id === 'medium') {
-        this.spawnMissile('predictive', 0, 1.06);
-        this.queuedShots.push({ delay: 0.28, kind: 'aimed', targetYOffset: this.playerY > 240 ? -46 : 46, speedMult: 0.96 });
+        this.spawnMissile('predictive', 0, 1.06, worldSpeedMult);
+        this.queuedShots.push({
+          delay: 0.28,
+          kind: 'aimed',
+          targetYOffset: this.playerY > 240 ? -46 : 46,
+          speedMult: 0.96,
+        });
       } else {
-        // Hard anti-camp pincer bracket forcing climb or dive
-        this.spawnMissile('predictive', -42, 1.05);
+        this.spawnMissile('predictive', -42, 1.05, worldSpeedMult);
         this.queuedShots.push({ delay: 0.16, kind: 'predictive', targetYOffset: 42, speedMult: 1.05 });
         this.queuedShots.push({ delay: 0.42, kind: 'seeker', targetYOffset: 0, speedMult: 0.9 });
       }
       return;
     }
 
-    // Decide between combo pattern and single varied shot
     const useCombo = Math.random() < this.difficulty.comboChance;
     if (useCombo) {
       const comboRoll = Math.random();
       if (comboRoll < 0.45) {
-        // Double-tap: aimed shot + predictive lead shot
-        this.spawnMissile('aimed', 0, 0.96);
+        this.spawnMissile('aimed', 0, 0.96, worldSpeedMult);
         this.queuedShots.push({ delay: 0.28, kind: 'predictive', targetYOffset: 0, speedMult: 1.08 });
       } else if (comboRoll < 0.8) {
-        // Speed mix: slower wave/seeker + faster straight/predictive
         const slowKind: MissilePattern = patterns.includes('seeker') ? 'seeker' : 'wave';
-        this.spawnMissile(slowKind, 0, 0.84);
+        this.spawnMissile(slowKind, 0, 0.84, worldSpeedMult);
         this.queuedShots.push({ delay: 0.34, kind: 'predictive', targetYOffset: 0, speedMult: 1.1 });
       } else {
-        // Pincer bracket
-        this.spawnMissile('aimed', -38, 1.0);
+        this.spawnMissile('aimed', -38, 1.0, worldSpeedMult);
         this.queuedShots.push({ delay: 0.22, kind: 'aimed', targetYOffset: 38, speedMult: 1.0 });
       }
       return;
     }
 
-    // Pick single strategic missile with slight speed variety
     let kind = patterns[Math.floor(Math.random() * patterns.length)];
-    // Bias toward predictive/aimed when player is moving fast vertically
     if (Math.abs(this.playerVy) > 130 && patterns.includes('predictive') && Math.random() < 0.55) {
       kind = 'predictive';
     }
@@ -799,7 +890,7 @@ export class SkyScramblerEngine {
         ? this.randomRange(0.86, 0.98)
         : this.randomRange(0.95, 1.12);
 
-    this.spawnMissile(kind, 0, speedMult);
+    this.spawnMissile(kind, 0, speedMult, worldSpeedMult);
 
     if (Math.random() < this.difficulty.burstChance) {
       const followKind: MissilePattern = patterns.includes('predictive') ? 'predictive' : 'aimed';
@@ -807,12 +898,16 @@ export class SkyScramblerEngine {
     }
   }
 
-  private spawnMissile(kind: MissilePattern, targetYOffset = 0, speedMult = 1.0): void {
-    // Ensure missile never spawns directly on top of the player
+  private spawnMissile(
+    kind: MissilePattern,
+    targetYOffset = 0,
+    speedMult = 1.0,
+    worldSpeedMult = 1.0
+  ): void {
     const s = this.widthScale;
     const launchX = Math.max(this.playerX + Math.round(220 * s), this.enemyX - 18);
     const launchY = this.enemyY + 18;
-    const speed = this.difficulty.missileSpeed * (0.72 + 0.28 * s) * speedMult;
+    const speed = this.difficulty.missileSpeed * worldSpeedMult * (0.72 + 0.28 * s) * speedMult;
 
     let vx = -speed;
     let vy = 0;
@@ -821,7 +916,7 @@ export class SkyScramblerEngine {
       const targetX = this.playerX + 26;
       const baseTargetY =
         kind === 'predictive'
-          ? this.computePredictedPlayerY(speedMult)
+          ? this.computePredictedPlayerY(speedMult, worldSpeedMult)
           : this.playerY + 16;
       const targetY = Math.max(32, Math.min(GROUND_Y - 34, baseTargetY + targetYOffset));
 
@@ -848,7 +943,7 @@ export class SkyScramblerEngine {
     this.spawnParticle(launchX, launchY + 6, -70, 0, 6, '#FACC15', 0.24);
   }
 
-  private updateMissiles(dt: number): void {
+  private updateMissiles(dt: number, worldSpeedMult: number): void {
     for (let i = this.missiles.length - 1; i >= 0; i--) {
       const m = this.missiles[i];
       m.age += dt;
@@ -857,10 +952,10 @@ export class SkyScramblerEngine {
         m.x += m.vx * dt;
         m.y = m.baseY + Math.sin(m.age * 4.5) * 52;
       } else if (m.kind === 'seeker') {
-        // Gentle bounded homing early in flight so sharp climbs/dives shake it cleanly
         if (m.age < 1.2 && m.x > this.playerX + 75) {
           const desiredVy = (this.playerY + 14 - m.y) * 1.45;
-          const clampedVy = Math.max(-145, Math.min(145, desiredVy));
+          const maxTurn = 145 * Math.min(1.25, worldSpeedMult);
+          const clampedVy = Math.max(-maxTurn, Math.min(maxTurn, desiredVy));
           m.vy += (clampedVy - m.vy) * Math.min(1, dt * 3.1);
         }
         m.x += m.vx * dt;
@@ -870,10 +965,8 @@ export class SkyScramblerEngine {
         m.y += m.vy * dt;
       }
 
-      // Clamp missile vertically to sky
       m.y = Math.max(24, Math.min(GROUND_Y - 24, m.y));
 
-      // Animated missile smoke/spark trail
       if (Math.random() < 0.65) {
         const trailColor =
           m.kind === 'wave' || m.kind === 'seeker'
@@ -884,7 +977,6 @@ export class SkyScramblerEngine {
         this.spawnParticle(m.x + 36, m.y + 8, 60, (Math.random() - 0.5) * 28, 4, trailColor, 0.26);
       }
 
-      // Award dodge bonus once missile safely passes behind player
       if (!m.passedPlayer && m.x + 36 < this.playerX) {
         m.passedPlayer = true;
         this.missilesDodged++;
@@ -908,11 +1000,11 @@ export class SkyScramblerEngine {
     }
   }
 
-  private updateBirds(dt: number): void {
+  private updateBirds(dt: number, speedMult: number): void {
     this.birdCooldown -= dt;
     if (this.birdCooldown <= 0) {
       const birdY = this.randomRange(68, GROUND_Y - 82);
-      const speedScale = 0.75 + 0.25 * this.widthScale;
+      const speedScale = (0.75 + 0.25 * this.widthScale) * (0.82 + 0.18 * speedMult);
       this.birds.push({
         id: this.entityIdSeq++,
         x: this.stageWidth + 30,
@@ -924,7 +1016,9 @@ export class SkyScramblerEngine {
         wingUp: true,
       });
       soundEngine.playSfx('bird');
-      this.birdCooldown = this.randomRange(this.difficulty.birdIntervalMin, this.difficulty.birdIntervalMax);
+      const cadenceDiv = Math.min(1.25, 0.8 + speedMult * 0.2);
+      this.birdCooldown =
+        this.randomRange(this.difficulty.birdIntervalMin, this.difficulty.birdIntervalMax) / cadenceDiv;
     }
 
     for (let i = this.birds.length - 1; i >= 0; i--) {
@@ -944,8 +1038,90 @@ export class SkyScramblerEngine {
     }
   }
 
+  private isSafeCoinSpot(x: number, y: number): boolean {
+    for (const m of this.missiles) {
+      if (Math.abs(m.x - x) < 76 && Math.abs(m.y - y) < 46) return false;
+    }
+    for (const b of this.birds) {
+      if (Math.abs(b.x - x) < 76 && Math.abs(b.y - y) < 46) return false;
+    }
+    return true;
+  }
+
+  private spawnCoinPattern(speedMult: number): void {
+    const startX = this.stageWidth + 32;
+    const baseY = this.randomRange(68, GROUND_Y - 76);
+    const speed = (175 + 45 * speedMult) * (0.78 + 0.22 * this.widthScale);
+    const count = Math.random() < 0.38 ? 3 : Math.random() < 0.65 ? 2 : 1;
+    const arcStep = Math.random() < 0.5 ? -24 : 24;
+
+    for (let i = 0; i < count; i++) {
+      const cx = startX + i * 44;
+      const cy = Math.max(58, Math.min(GROUND_Y - 62, baseY + (i === 1 ? arcStep : 0)));
+      if (!this.isSafeCoinSpot(cx, cy)) continue;
+      this.coins.push({
+        id: this.entityIdSeq++,
+        x: cx,
+        y: cy,
+        baseY: cy,
+        speed,
+        age: i * 0.4,
+        spinTimer: 0,
+        spinFrame: i % 4,
+        collected: false,
+      });
+    }
+  }
+
+  private updateCoins(dt: number, speedMult: number): void {
+    this.coinCooldown -= dt;
+    if (this.coinCooldown <= 0) {
+      this.spawnCoinPattern(speedMult);
+      this.coinCooldown = this.randomRange(this.difficulty.coinIntervalMin, this.difficulty.coinIntervalMax);
+    }
+
+    // Generous pickup hitbox matching plane sprite
+    const px = this.playerX + 4;
+    const py = this.playerY + 2;
+    const pw = 46;
+    const ph = 30;
+
+    for (let i = this.coins.length - 1; i >= 0; i--) {
+      const c = this.coins[i];
+      c.age += dt;
+      c.x -= c.speed * dt;
+      c.y = c.baseY + Math.sin(c.age * 4.2) * 8;
+      c.spinTimer += dt;
+      if (c.spinTimer >= 0.11) {
+        c.spinTimer = 0;
+        c.spinFrame = (c.spinFrame + 1) % 4;
+      }
+
+      if (!c.collected && this.rectsOverlap(px, py, pw, ph, c.x, c.y, 24, 24)) {
+        c.collected = true;
+        this.coins.splice(i, 1);
+        this.runCoins += ECONOMY_CONFIG.coinValue;
+        this.score += ECONOMY_CONFIG.coinBonusScore;
+        this.onCoinCollected?.(ECONOMY_CONFIG.coinValue);
+        soundEngine.playSfx('coin');
+        this.spawnBurst(c.x + 12, c.y + 12, 10, ['#FACC15', '#FEF08A', '#FFFFFF', '#F59E0B']);
+        this.floatingTexts.push({
+          x: c.x + 12,
+          y: c.y - 8,
+          text: '+1 COIN',
+          color: '#FACC15',
+          life: 0.75,
+        });
+        continue;
+      }
+
+      if (c.x < -40) {
+        this.coins.splice(i, 1);
+      }
+    }
+  }
+
   private checkCollisions(): void {
-    // Forgiving inner player hitbox (player sprite is 18*3 = 54w, 11*3 = 33h)
     const px = this.playerX + 10;
     const py = this.playerY + 7;
     const pw = 36;
@@ -953,7 +1129,6 @@ export class SkyScramblerEngine {
 
     for (let i = this.missiles.length - 1; i >= 0; i--) {
       const m = this.missiles[i];
-      // Missile sprite 12*3 = 36w, 6*3 = 18h
       if (this.rectsOverlap(px, py, pw, ph, m.x + 3, m.y + 3, 28, 12)) {
         this.missiles.splice(i, 1);
         this.handleDamage(m.x + 12, m.y + 8, 'MISSILE HIT!');
@@ -963,7 +1138,6 @@ export class SkyScramblerEngine {
 
     for (let i = this.birds.length - 1; i >= 0; i--) {
       const b = this.birds[i];
-      // Bird sprite 12*3 = 36w, 9*3 = 27h
       if (this.rectsOverlap(px, py, pw, ph, b.x + 6, b.y + 6, 22, 15)) {
         this.birds.splice(i, 1);
         this.handleDamage(b.x + 14, b.y + 12, 'BIRD STRIKE!');
@@ -1009,7 +1183,6 @@ export class SkyScramblerEngine {
 
   private updateCrashing(dt: number): void {
     this.scrollWorld(dt, 140);
-    // Keep existing missiles flying out harmlessly
     for (let i = this.missiles.length - 1; i >= 0; i--) {
       const m = this.missiles[i];
       m.x += m.vx * dt;
@@ -1131,65 +1304,75 @@ export class SkyScramblerEngine {
   private render(): void {
     const ctx = this.ctx;
     const isDark = this.theme === 'dark';
+    const skyPalette = getDynamicSkyPalette(this.theme, this.survivalSeconds);
 
     ctx.save();
     ctx.imageSmoothingEnabled = false;
 
-    // Screen shake transform
     if (this.shakeTime > 0) {
       const sx = (Math.random() - 0.5) * this.shakeIntensity * 2;
       const sy = (Math.random() - 0.5) * this.shakeIntensity * 2;
       ctx.translate(sx, sy);
     }
 
-    // 1. Sky Gradient Bands (retro pixel bands)
-    this.renderSky(ctx, isDark);
+    // 1. Dynamic Sky Gradient Bands
+    this.renderSky(ctx, skyPalette);
 
-    // 2. Stars (dark mode) & Clouds
-    if (isDark) {
+    // 2. Stars, Sun/Moon & Clouds
+    if (skyPalette.starAlpha > 0.05) {
       for (const s of this.stars) {
         if (s.x > this.stageWidth) continue;
         const twinkle = Math.sin(this.survivalSeconds * 3 + s.phase) > 0.3 ? 1 : 0.45;
-        ctx.fillStyle = `rgba(224, 242, 254, ${twinkle})`;
+        ctx.fillStyle = `rgba(224, 242, 254, ${(twinkle * skyPalette.starAlpha).toFixed(2)})`;
         ctx.fillRect(s.x, s.y, s.size, s.size);
       }
-    } else {
-      // Retro pixel sun
+    }
+
+    if (skyPalette.sunAlpha > 0.05) {
       const sunX = this.stageWidth - 170;
+      ctx.save();
+      ctx.globalAlpha = skyPalette.sunAlpha;
       ctx.fillStyle = '#FDE047';
       ctx.fillRect(sunX, 44, 48, 48);
       ctx.fillStyle = '#FEF08A';
       ctx.fillRect(sunX + 6, 50, 36, 36);
+      ctx.restore();
     }
 
     for (const c of this.clouds) {
-      drawCloudSprite(ctx, c.x, c.y, c.scale, isDark);
+      drawCloudSprite(ctx, c.x, c.y, c.scale, isDark || skyPalette.darknessProgress > 0.45);
     }
 
     // 3. Distant Pixel Mountains & Ground Runway
-    this.renderTerrain(ctx, isDark);
+    this.renderTerrain(ctx, skyPalette);
 
-    // 4. Scene 1 Hangar on runway (scrolls off as flight begins)
+    // 4. Hangar on runway
     if (this.phase === 'takeoff' || this.survivalSeconds < 3) {
-      const hangarOffset = this.phase === 'takeoff' ? Math.max(0, this.takeoffElapsed - 2.6) * 210 : this.survivalSeconds * 230 + 360;
+      const hangarOffset =
+        this.phase === 'takeoff' ? Math.max(0, this.takeoffElapsed - 2.6) * 210 : this.survivalSeconds * 230 + 360;
       const hx = 28 - hangarOffset;
       if (hx > -140) {
-        this.renderHangar(ctx, hx, isDark);
+        this.renderHangar(ctx, hx, skyPalette);
       }
     }
 
-    // 5. Birds
+    // 5. Collectible Coins
+    for (const coin of this.coins) {
+      drawCoinSprite(ctx, coin.x, coin.y, 3, coin.spinFrame);
+    }
+
+    // 6. Birds
     for (const b of this.birds) {
       drawBirdSprite(ctx, b.x, b.y, 3, b.wingUp);
     }
 
-    // 6. Missiles
+    // 7. Missiles
     for (const m of this.missiles) {
       const angle = Math.atan2(m.vy, Math.abs(m.vx)) * -0.45;
       drawMissileSprite(ctx, m.x, m.y, 3, m.kind, angle);
     }
 
-    // 7. Enemy Jet + Targeting Sightline & Telegraph Warning Beacon
+    // 8. Enemy Jet + Targeting Sightline & Telegraph Warning Beacon
     if (this.phase === 'flight' && (this.telegraphTimer > 0 || this.lockOnActive)) {
       const sightY = this.telegraphTimer > 0 ? this.telegraphTargetY : this.playerY + 16;
       const flash = Math.floor(this.survivalSeconds * 16) % 2 === 0;
@@ -1207,7 +1390,6 @@ export class SkyScramblerEngine {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Pixel lock-on corner reticle at targeted altitude
       const rx = Math.round(this.playerX + 26);
       const ry = Math.round(sightY);
       ctx.strokeStyle = this.lockOnActive ? '#EF4444' : '#FACC15';
@@ -1236,15 +1418,22 @@ export class SkyScramblerEngine {
       ctx.fillText('!', Math.round(this.enemyX - 11), Math.round(this.enemyY + 23));
     }
 
-    // 8. Player Plane (blink during invulnerability, hide if crashed into ground)
+    // 9. Player Plane with Equipped Skin
     const showPlayer =
       !this.crashHitGround &&
       (this.invulnTimer <= 0 || Math.floor(this.invulnTimer * 16) % 2 === 0);
     if (showPlayer) {
-      drawPlayerSprite(ctx, this.playerX, this.playerY, 3, this.propFrame, this.playerAngle);
+      drawPlayerSprite(ctx, this.playerX, this.playerY, 3, this.propFrame, this.playerAngle, this.skinId);
+      if (this.invulnTimer > 0) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(Math.round(this.playerX - 4), Math.round(this.playerY - 4), 62, 41);
+        ctx.restore();
+      }
     }
 
-    // 9. Particles & Floating Score Popups
+    // 10. Particles & Floating Score Popups
     for (const p of this.particles) {
       ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
       ctx.fillStyle = p.color;
@@ -1263,7 +1452,7 @@ export class SkyScramblerEngine {
     }
     ctx.globalAlpha = 1;
 
-    // 10. Scene 1 / Transition Banner Overlay inside canvas
+    // 11. Scene 1 / Transition Banner Overlay inside canvas
     if (this.countdownText || this.sceneBanner) {
       this.renderCanvasBanner(ctx, isDark);
     }
@@ -1271,10 +1460,8 @@ export class SkyScramblerEngine {
     ctx.restore();
   }
 
-  private renderSky(ctx: CanvasRenderingContext2D, isDark: boolean): void {
-    const bands = isDark
-      ? ['#090D1F', '#0F172A', '#172554', '#1E1B4B', '#312E81']
-      : ['#0284C7', '#0EA5E9', '#38BDF8', '#7DD3FC', '#BAE6FD'];
+  private renderSky(ctx: CanvasRenderingContext2D, palette: SkyPaletteFrame): void {
+    const bands = palette.skyBands;
     const bandHeight = Math.ceil(GROUND_Y / bands.length);
     for (let i = 0; i < bands.length; i++) {
       ctx.fillStyle = bands[i];
@@ -1282,10 +1469,9 @@ export class SkyScramblerEngine {
     }
   }
 
-  private renderTerrain(ctx: CanvasRenderingContext2D, isDark: boolean): void {
-    // Distant pixel hills
+  private renderTerrain(ctx: CanvasRenderingContext2D, palette: SkyPaletteFrame): void {
     const hillOffset = Math.floor((this.scrollX * 0.35) % 240);
-    ctx.fillStyle = isDark ? '#1E293B' : '#64748B';
+    ctx.fillStyle = palette.hillsColor;
     for (let x = -240; x < this.stageWidth + 240; x += 240) {
       const bx = x - hillOffset;
       ctx.fillRect(bx + 20, GROUND_Y - 36, 120, 36);
@@ -1293,29 +1479,26 @@ export class SkyScramblerEngine {
       ctx.fillRect(bx + 150, GROUND_Y - 26, 80, 26);
     }
 
-    // Grass strip
-    ctx.fillStyle = isDark ? '#065F46' : '#16A34A';
+    ctx.fillStyle = palette.grassBase;
     ctx.fillRect(0, GROUND_Y, this.stageWidth, 16);
-    ctx.fillStyle = isDark ? '#047857' : '#22C55E';
+    ctx.fillStyle = palette.grassTop;
     ctx.fillRect(0, GROUND_Y, this.stageWidth, 6);
 
-    // Runway / Earth below grass
-    ctx.fillStyle = isDark ? '#1E293B' : '#334155';
+    ctx.fillStyle = palette.runwayBg;
     ctx.fillRect(0, GROUND_Y + 16, this.stageWidth, STAGE_HEIGHT - (GROUND_Y + 16));
 
-    // Scrolling dashed runway stripes
     const stripeOffset = Math.floor(this.scrollX % 96);
-    ctx.fillStyle = isDark ? '#38BDF8' : '#F8FAFC';
+    ctx.fillStyle = palette.runwayStripe;
     for (let x = -96; x < this.stageWidth + 96; x += 96) {
       ctx.fillRect(x - stripeOffset, GROUND_Y + 32, 48, 6);
     }
   }
 
-  private renderHangar(ctx: CanvasRenderingContext2D, x: number, isDark: boolean): void {
+  private renderHangar(ctx: CanvasRenderingContext2D, x: number, palette: SkyPaletteFrame): void {
     const rx = Math.round(x);
-    ctx.fillStyle = isDark ? '#334155' : '#94A3B8';
+    ctx.fillStyle = palette.hangarWall;
     ctx.fillRect(rx, GROUND_Y - 64, 92, 64);
-    ctx.fillStyle = isDark ? '#1E293B' : '#475569';
+    ctx.fillStyle = palette.hangarDoor;
     ctx.fillRect(rx + 12, GROUND_Y - 46, 68, 46);
     ctx.fillStyle = '#EF4444';
     ctx.fillRect(rx - 4, GROUND_Y - 72, 100, 10);
@@ -1364,6 +1547,9 @@ export class SkyScramblerEngine {
       highScore: Math.max(this.highScore, Math.round(this.score)),
       survivalSeconds: this.survivalSeconds,
       missilesDodged: this.missilesDodged,
+      runCoins: this.runCoins,
+      speedMultiplier: Number(this.getSpeedMultiplier().toFixed(2)),
+      hasRevivedThisRun: this.hasRevivedThisRun,
       voiceLevel: this.lastVoiceLevel,
       voiceThreshold: this.lastVoiceThreshold,
       voiceActive: this.lastVoiceActive,

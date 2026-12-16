@@ -10,8 +10,10 @@ import {
   DifficultyId,
   HudSnapshot,
   MicStatus,
+  PlaneSkinId,
   ThemeMode,
 } from '../types/game';
+import { PixelCoinIcon } from './CoinBadge';
 import { GameOverScreen } from './GameOverScreen';
 import { PauseModal } from './PauseModal';
 import { PixelHeart } from './PixelHeart';
@@ -23,6 +25,10 @@ interface GameViewProps {
   onToggleTheme: () => void;
   controlMode: ControlMode;
   onSelectControlMode: (mode: ControlMode) => void;
+  skinId: PlaneSkinId;
+  totalCoins: number;
+  onCoinCollected: (amount: number) => void;
+  onSpendReviveCoins: () => boolean;
   micStatus: MicStatus;
   micError: string;
   sensitivity: number;
@@ -58,6 +64,10 @@ export const GameView: React.FC<GameViewProps> = ({
   onToggleTheme,
   controlMode,
   onSelectControlMode,
+  skinId,
+  totalCoins,
+  onCoinCollected,
+  onSpendReviveCoins,
   micStatus,
   micError,
   sensitivity,
@@ -70,6 +80,9 @@ export const GameView: React.FC<GameViewProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<SkyScramblerEngine | null>(null);
+  const onCoinCollectedRef = useRef(onCoinCollected);
+  onCoinCollectedRef.current = onCoinCollected;
+
   const [climbingTouch, setClimbingTouch] = useState(false);
   const [stageWidth, setStageWidth] = useState<number>(() => getResponsiveStageWidth());
 
@@ -83,6 +96,9 @@ export const GameView: React.FC<GameViewProps> = ({
     highScore: 0,
     survivalSeconds: 0,
     missilesDodged: 0,
+    runCoins: 0,
+    speedMultiplier: 1,
+    hasRevivedThisRun: false,
     voiceLevel: 0,
     voiceThreshold: 0.25,
     voiceActive: false,
@@ -103,8 +119,10 @@ export const GameView: React.FC<GameViewProps> = ({
       difficulty,
       theme,
       controlMode,
+      skinId,
       stageWidth: initialWidth,
       onHudUpdate: (snapshot) => setHud(snapshot),
+      onCoinCollected: (amount) => onCoinCollectedRef.current(amount),
     });
     engineRef.current = engine;
     engine.start();
@@ -133,7 +151,7 @@ export const GameView: React.FC<GameViewProps> = ({
     };
   }, []);
 
-  // Keep engine synced with theme & controlMode changes
+  // Keep engine synced with theme, controlMode & skin changes
   useEffect(() => {
     engineRef.current?.setTheme(theme);
   }, [theme]);
@@ -141,6 +159,10 @@ export const GameView: React.FC<GameViewProps> = ({
   useEffect(() => {
     engineRef.current?.setControlMode(controlMode);
   }, [controlMode]);
+
+  useEffect(() => {
+    engineRef.current?.setSkin(skinId);
+  }, [skinId]);
 
   // Keyboard & Tab visibility handlers
   useEffect(() => {
@@ -204,6 +226,7 @@ export const GameView: React.FC<GameViewProps> = ({
 
   const startTouchClimb = () => {
     soundEngine.unlock();
+    voiceDetector.unlockFromGesture();
     void voiceDetector.ensureRunning();
     setClimbingTouch(true);
     engineRef.current?.setPointerClimb(true);
@@ -215,10 +238,23 @@ export const GameView: React.FC<GameViewProps> = ({
   };
 
   const handleRestart = () => {
+    soundEngine.unlock();
     soundEngine.playSfx('click');
     soundEngine.stopMusic();
+    voiceDetector.unlockFromGesture();
     void voiceDetector.ensureRunning();
     engineRef.current?.reset(difficulty);
+  };
+
+  const handleRevive = (): boolean => {
+    if (engineRef.current?.getPhase() !== 'gameover' || hud.hasRevivedThisRun) {
+      return false;
+    }
+    soundEngine.unlock();
+    voiceDetector.unlockFromGesture();
+    const paid = onSpendReviveCoins();
+    if (!paid) return false;
+    return engineRef.current?.revive() ?? false;
   };
 
   const handlePause = () => {
@@ -227,7 +263,9 @@ export const GameView: React.FC<GameViewProps> = ({
   };
 
   const handleResume = () => {
+    soundEngine.unlock();
     soundEngine.playSfx('click');
+    voiceDetector.unlockFromGesture();
     void voiceDetector.ensureRunning();
     engineRef.current?.resume();
   };
@@ -272,18 +310,28 @@ export const GameView: React.FC<GameViewProps> = ({
             </div>
 
             <span className="hidden md:inline text-xs font-semibold text-slate-600 dark:text-slate-400">
-              {tier.name} · {tier.subtitle}
+              {tier.name} · {hud.speedMultiplier.toFixed(2)}x
             </span>
           </div>
 
-          {/* Score & Timer */}
-          <div className="flex items-center gap-3 sm:gap-6">
+          {/* Score, Coins & Timer */}
+          <div className="flex items-center gap-3 sm:gap-5">
             <div className="text-center">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Score
               </div>
               <div className="font-arcade text-lg sm:text-2xl font-bold font-mono-tabular leading-none">
                 {hud.score}
+              </div>
+            </div>
+
+            <div className="text-center">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Coins
+              </div>
+              <div className="flex items-center justify-center gap-1 font-arcade text-lg sm:text-2xl font-bold font-mono-tabular leading-none text-amber-600 dark:text-amber-400">
+                <PixelCoinIcon size={15} className="sm:w-4 sm:h-4" />
+                <span>{hud.runCoins}</span>
               </div>
             </div>
 
@@ -438,7 +486,7 @@ export const GameView: React.FC<GameViewProps> = ({
         onMainMenu={handleMenu}
       />
 
-      {/* Game Over Overlay */}
+      {/* Game Over / Revive Overlay */}
       <GameOverScreen
         open={hud.phase === 'gameover'}
         score={hud.score}
@@ -446,8 +494,12 @@ export const GameView: React.FC<GameViewProps> = ({
         isNewRecord={hud.isNewRecord}
         survivalSeconds={hud.survivalSeconds}
         missilesDodged={hud.missilesDodged}
+        runCoins={hud.runCoins}
+        totalCoins={totalCoins}
+        hasRevivedThisRun={hud.hasRevivedThisRun}
         difficulty={difficulty}
         crashMessage={hud.crashMessage}
+        onRevive={handleRevive}
         onRetry={handleRestart}
         onMainMenu={handleMenu}
       />

@@ -73,10 +73,10 @@ export const HowToPlayModal: React.FC<HowToPlayModalProps> = ({ open, onClose })
           <div className="p-4 bg-emerald-50 dark:bg-slate-800/70 border-2 border-slate-900 dark:border-slate-700 space-y-2">
             <div className="flex items-center gap-2 font-arcade text-lg font-bold text-emerald-700 dark:text-emerald-300">
               <Heart className="w-5 h-5" />
-              <span>Three Hearts to Survive</span>
+              <span>Hearts, Coins &amp; Revives</span>
             </div>
             <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-              You start with 3 hearts. Every missile or bird impact costs 1 heart and grants brief blink protection. Losing all 3 hearts triggers a dramatic crash!
+              You start with 3 hearts. Collect spinning gold coins in the sky to unlock new airplane skins in the Plane Hangar or spend 20 coins for a one-time Emergency Revive after crashing!
             </p>
           </div>
         </div>

@@ -1,6 +1,7 @@
 // Crisp pixel-art sprite matrices & offscreen canvas cache for 60fps arcade rendering
 
-import { MissilePattern } from '../types/game';
+import { PLANE_SKINS_BY_ID } from '../config/skins';
+import { MissilePattern, PlaneSkinId } from '../types/game';
 
 type Palette = Record<string, string>;
 
@@ -69,14 +70,46 @@ const PLAYER_SPRITE_B = [
   '.....WW..WW.......',
 ];
 
-const PLAYER_PALETTE: Palette = {
-  R: '#EF4444', // Red tail/nose stripe
-  W: '#F8FAFC', // Crisp fuselage white
-  B: '#2563EB', // Cobalt arcade blue
-  C: '#0EA5E9', // Canopy glass
-  L: '#BAE6FD', // Canopy highlight
-  Y: '#FACC15', // Propeller yellow
-  G: '#F59E0B', // Golden wing
+// Collectible Pixel Coin (8x8, 3 animation frames for crisp spinning shine)
+const COIN_FRAME_0 = [
+  '..KKKK..',
+  '.KGGGGK.',
+  'KGGLLGGK',
+  'KGGLSGGK',
+  'KGGLSGGK',
+  'KGGDDGGK',
+  '.KDDDDK.',
+  '..KKKK..',
+];
+
+const COIN_FRAME_1 = [
+  '...KK...',
+  '..KGGK..',
+  '.KGLGGK.',
+  '.KGLSGK.',
+  '.KGLSGK.',
+  '.KGDGGK.',
+  '..KDDK..',
+  '...KK...',
+];
+
+const COIN_FRAME_2 = [
+  '...KK...',
+  '...KK...',
+  '..KGGK..',
+  '..KLLK..',
+  '..KLLK..',
+  '..KDDK..',
+  '...KK...',
+  '...KK...',
+];
+
+const COIN_PALETTE: Palette = {
+  K: '#0F172A',
+  G: '#FACC15',
+  L: '#FEF08A',
+  S: '#FFFFFF',
+  D: '#D97706',
 };
 
 // Enemy Interceptor Jet (facing left, 19x11)
@@ -109,13 +142,13 @@ const ENEMY_SPRITE_B = [
 ].map((row) => row.slice(0, 19));
 
 const ENEMY_PALETTE: Palette = {
-  K: '#1E293B', // Dark armor charcoal
-  D: '#475569', // Steel body
-  R: '#DC2626', // Crimson enemy markings
-  A: '#F59E0B', // Cockpit visor amber
-  Y: '#FEF08A', // Visor glint
-  F: '#FB923C', // Afterburner orange
-  O: '#FEF08A', // Afterburner core
+  K: '#1E293B',
+  D: '#475569',
+  R: '#DC2626',
+  A: '#F59E0B',
+  Y: '#FEF08A',
+  F: '#FB923C',
+  O: '#FEF08A',
 };
 
 // Missiles (facing left, 12x6)
@@ -211,12 +244,15 @@ export function drawPlayerSprite(
   y: number,
   scale: number,
   propFrame: number,
-  angleRad: number
+  angleRad: number,
+  skinId: PlaneSkinId = 'classic'
 ): void {
+  const skin = PLANE_SKINS_BY_ID[skinId] ?? PLANE_SKINS_BY_ID.classic;
+  const frameKey = propFrame % 2 === 0 ? 'a' : 'b';
   const sprite = getSpriteCanvas(
-    propFrame % 2 === 0 ? 'player_a' : 'player_b',
-    propFrame % 2 === 0 ? PLAYER_SPRITE_A : PLAYER_SPRITE_B,
-    PLAYER_PALETTE,
+    `player_${skin.id}_${frameKey}`,
+    frameKey === 'a' ? PLAYER_SPRITE_A : PLAYER_SPRITE_B,
+    skin.palette,
     scale
   );
   ctx.save();
@@ -225,6 +261,20 @@ export function drawPlayerSprite(
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(sprite, -sprite.width / 2, -sprite.height / 2);
   ctx.restore();
+}
+
+export function drawCoinSprite(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  spinFrame: number
+): void {
+  const frames = [COIN_FRAME_0, COIN_FRAME_1, COIN_FRAME_2, COIN_FRAME_1];
+  const idx = Math.abs(spinFrame) % frames.length;
+  const sprite = getSpriteCanvas(`coin_${idx}`, frames[idx], COIN_PALETTE, scale);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(sprite, Math.round(x), Math.round(y));
 }
 
 export function drawEnemySprite(

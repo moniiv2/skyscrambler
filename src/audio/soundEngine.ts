@@ -15,6 +15,9 @@ export type SfxName =
   | 'gameOver'
   | 'highScore'
   | 'dodgeBonus'
+  | 'coin'
+  | 'revive'
+  | 'purchase'
   | 'click';
 
 const AUDIO_STORAGE_KEY = 'skyscrambler_audio';
@@ -116,7 +119,8 @@ class ArcadeSoundEngine {
       this.noiseBuffer = this.createNoiseBuffer(this.ctx);
       this.applyGains();
     }
-    if (this.ctx.state === 'suspended') {
+    const state = this.ctx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
@@ -328,6 +332,27 @@ class ArcadeSoundEngine {
       case 'dodgeBonus':
         if (!this.canPlay(name, 160)) return;
         this.playTone(880, 1174.66, 0.09, 'square', 0.1);
+        break;
+
+      case 'coin':
+        if (!this.canPlay(name, 65)) return;
+        this.playTone(987.77, 987.77, 0.065, 'square', 0.15, 0);
+        this.playTone(1318.51, 1318.51, 0.16, 'square', 0.16, 0.065);
+        break;
+
+      case 'revive':
+        if (!this.canPlay(name, 400)) return;
+        this.playTone(440, 440, 0.08, 'square', 0.16, 0);
+        this.playTone(554.37, 554.37, 0.08, 'square', 0.16, 0.08);
+        this.playTone(659.25, 659.25, 0.08, 'square', 0.18, 0.16);
+        this.playTone(880, 1046.5, 0.24, 'square', 0.2, 0.24);
+        break;
+
+      case 'purchase':
+        if (!this.canPlay(name, 200)) return;
+        this.playTone(587.33, 587.33, 0.07, 'triangle', 0.18, 0);
+        this.playTone(783.99, 783.99, 0.07, 'triangle', 0.18, 0.07);
+        this.playTone(1174.66, 1174.66, 0.18, 'square', 0.16, 0.14);
         break;
     }
   }

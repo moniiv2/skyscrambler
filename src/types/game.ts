@@ -1,4 +1,4 @@
-export type GameScreen = 'menu' | 'playing';
+export type GameScreen = 'menu' | 'playing' | 'shop';
 
 export type GamePhase = 'takeoff' | 'flight' | 'crashing' | 'paused' | 'gameover';
 
@@ -7,6 +7,38 @@ export type DifficultyId = 'easy' | 'medium' | 'hard';
 export type ControlMode = 'voice' | 'manual';
 
 export type ThemeMode = 'light' | 'dark';
+
+export type PlaneSkinId =
+  | 'classic'
+  | 'crimson'
+  | 'emerald'
+  | 'solar'
+  | 'midnight'
+  | 'cyber';
+
+export interface PlaneSkinConfig {
+  id: PlaneSkinId;
+  name: string;
+  tagline: string;
+  price: number;
+  palette: {
+    R: string;
+    W: string;
+    B: string;
+    C: string;
+    L: string;
+    Y: string;
+    G: string;
+  };
+  trailColor: string;
+  accentBg: string;
+}
+
+export interface PlayerProgress {
+  coins: number;
+  ownedSkins: PlaneSkinId[];
+  equippedSkin: PlaneSkinId;
+}
 
 export type MicStatus =
   | 'idle'
@@ -47,6 +79,10 @@ export interface DifficultyConfig {
   campThresholdSec: number;
   telegraphSec: number;
   scoreMultiplier: number;
+  speedRampRate: number;
+  maxSpeedMultiplier: number;
+  coinIntervalMin: number;
+  coinIntervalMax: number;
   bulletsSummary: string[];
 }
 
@@ -73,6 +109,9 @@ export interface HudSnapshot {
   highScore: number;
   survivalSeconds: number;
   missilesDodged: number;
+  runCoins: number;
+  speedMultiplier: number;
+  hasRevivedThisRun: boolean;
   voiceLevel: number;
   voiceThreshold: number;
   voiceActive: boolean;
