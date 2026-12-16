@@ -1,0 +1,6 @@
+{
+  "name": "SkyScrambler",
+  "description": "A voice-activated retro pixel-art arcade airplane survival game. Hum or speak to climb, dodge enemy missiles and birds, and survive the skies.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

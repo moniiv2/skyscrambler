@@ -1,0 +1,407 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Pause, Volume2, VolumeX, ArrowUp, Sun, Moon, Mic, Keyboard } from 'lucide-react';
+import { soundEngine } from '../audio/soundEngine';
+import { DIFFICULTIES } from '../config/difficulties';
+import { SkyScramblerEngine, STAGE_HEIGHT, STAGE_WIDTH } from '../game/engine';
+import {
+  AudioSettings,
+  ControlMode,
+  DifficultyId,
+  HudSnapshot,
+  MicStatus,
+  ThemeMode,
+} from '../types/game';
+import { GameOverScreen } from './GameOverScreen';
+import { PauseModal } from './PauseModal';
+import { PixelHeart } from './PixelHeart';
+import { VoiceMeter } from './VoiceMeter';
+
+interface GameViewProps {
+  difficulty: DifficultyId;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
+  controlMode: ControlMode;
+  onSelectControlMode: (mode: ControlMode) => void;
+  micStatus: MicStatus;
+  micError: string;
+  sensitivity: number;
+  onSensitivityChange: (value: number) => void;
+  onRequestMic: () => void;
+  audioSettings: AudioSettings;
+  onAudioChange: (partial: Partial<AudioSettings>) => void;
+  onToggleMute: () => void;
+  onReturnToMenu: () => void;
+}
+
+function formatTimer(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export const GameView: React.FC<GameViewProps> = ({
+  difficulty,
+  theme,
+  onToggleTheme,
+  controlMode,
+  onSelectControlMode,
+  micStatus,
+  micError,
+  sensitivity,
+  onSensitivityChange,
+  onRequestMic,
+  audioSettings,
+  onAudioChange,
+  onToggleMute,
+  onReturnToMenu,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<SkyScramblerEngine | null>(null);
+  const [climbingTouch, setClimbingTouch] = useState(false);
+
+  const [hud, setHud] = useState<HudSnapshot>({
+    phase: 'takeoff',
+    countdownText: '3',
+    sceneBanner: '',
+    hearts: 3,
+    maxHearts: 3,
+    score: 0,
+    highScore: 0,
+    survivalSeconds: 0,
+    missilesDodged: 0,
+    voiceLevel: 0,
+    voiceThreshold: 0.25,
+    voiceActive: false,
+    warningActive: false,
+    crashMessage: '',
+    isNewRecord: false,
+  });
+
+  // Boot game engine once on mount
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const engine = new SkyScramblerEngine(canvas, {
+      difficulty,
+      theme,
+      controlMode,
+      onHudUpdate: (snapshot) => setHud(snapshot),
+    });
+    engineRef.current = engine;
+    engine.start();
+
+    return () => {
+      soundEngine.stopMusic();
+      engine.destroy();
+      engineRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep engine synced with theme & controlMode changes
+  useEffect(() => {
+    engineRef.current?.setTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    engineRef.current?.setControlMode(controlMode);
+  }, [controlMode]);
+
+  // Keyboard & Tab visibility handlers
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+        if (engineRef.current?.getPhase() === 'flight' || engineRef.current?.getPhase() === 'takeoff') {
+          e.preventDefault();
+          engineRef.current?.setKeyClimb(true);
+        }
+      } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        if (engineRef.current?.getPhase() === 'flight') {
+          e.preventDefault();
+          engineRef.current?.setKeyDive(true);
+        }
+      } else if (e.code === 'KeyP' || e.code === 'Escape') {
+        const phase = engineRef.current?.getPhase();
+        if (phase === 'flight' || phase === 'takeoff') {
+          engineRef.current?.pause();
+        } else if (phase === 'paused') {
+          engineRef.current?.resume();
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+        engineRef.current?.setKeyClimb(false);
+      } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        engineRef.current?.setKeyDive(false);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        const phase = engineRef.current?.getPhase();
+        if (phase === 'flight' || phase === 'takeoff') {
+          engineRef.current?.pause();
+        }
+      }
+    };
+
+    const onBlur = () => {
+      engineRef.current?.setKeyClimb(false);
+      engineRef.current?.setKeyDive(false);
+      engineRef.current?.setPointerClimb(false);
+      setClimbingTouch(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('blur', onBlur);
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  const startTouchClimb = () => {
+    soundEngine.unlock();
+    setClimbingTouch(true);
+    engineRef.current?.setPointerClimb(true);
+  };
+
+  const stopTouchClimb = () => {
+    setClimbingTouch(false);
+    engineRef.current?.setPointerClimb(false);
+  };
+
+  const handleRestart = () => {
+    soundEngine.playSfx('click');
+    soundEngine.stopMusic();
+    engineRef.current?.reset(difficulty);
+  };
+
+  const handlePause = () => {
+    soundEngine.playSfx('click');
+    engineRef.current?.pause();
+  };
+
+  const handleResume = () => {
+    soundEngine.playSfx('click');
+    engineRef.current?.resume();
+  };
+
+  const handleMenu = () => {
+    soundEngine.playSfx('click');
+    soundEngine.stopMusic();
+    onReturnToMenu();
+  };
+
+  const tier = DIFFICULTIES[difficulty];
+  const micDisconnectedWarning =
+    controlMode === 'voice' &&
+    (micStatus === 'denied' ||
+      micStatus === 'unavailable' ||
+      micStatus === 'insecure' ||
+      micStatus === 'disconnected' ||
+      micStatus === 'error');
+
+  return (
+    <div className="min-h-[100dvh] flex flex-col bg-sky-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 select-none">
+      {/* Unobtrusive Top Arcade HUD */}
+      <header className="w-full border-b-3 border-slate-900 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-5 py-2">
+        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 sm:gap-4">
+          {/* Hearts & Difficulty */}
+          <div className="flex items-center gap-3">
+            <div
+              className="flex items-center gap-1"
+              aria-label={`Health: ${hud.hearts} of ${hud.maxHearts} hearts`}
+            >
+              {Array.from({ length: hud.maxHearts }).map((_, idx) => (
+                <PixelHeart key={idx} filled={idx < hud.hearts} size={24} />
+              ))}
+              <span className="ml-1 font-mono-tabular text-xs font-bold text-slate-700 dark:text-slate-300">
+                {hud.hearts}/{hud.maxHearts}
+              </span>
+            </div>
+
+            <span className="hidden md:inline text-xs font-semibold text-slate-600 dark:text-slate-400">
+              {tier.name} · {tier.subtitle}
+            </span>
+          </div>
+
+          {/* Score & Timer */}
+          <div className="flex items-center gap-4 sm:gap-6">
+            <div className="text-center">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Score
+              </div>
+              <div className="font-arcade text-xl sm:text-2xl font-bold font-mono-tabular leading-none">
+                {hud.score}
+              </div>
+            </div>
+
+            <div className="text-center">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Time
+              </div>
+              <div className="font-arcade text-xl sm:text-2xl font-bold font-mono-tabular leading-none">
+                {formatTimer(hud.survivalSeconds)}
+              </div>
+            </div>
+
+            <div className="hidden sm:block text-center">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Best
+              </div>
+              <div className="font-arcade text-xl sm:text-2xl font-bold font-mono-tabular leading-none text-amber-600 dark:text-amber-400">
+                {hud.highScore}
+              </div>
+            </div>
+          </div>
+
+          {/* Voice Meter + Quick Actions */}
+          <div className="flex items-center gap-2">
+            <VoiceMeter
+              compact
+              micStatus={micStatus}
+              voiceLevel={hud.voiceLevel}
+              voiceThreshold={hud.voiceThreshold}
+              voiceActive={hud.voiceActive}
+              sensitivity={sensitivity}
+              onSensitivityChange={onSensitivityChange}
+              onRequestMic={onRequestMic}
+            />
+
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="arcade-btn p-2 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-amber-300 cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={audioSettings.muted ? 'Unmute audio' : 'Mute audio'}
+              className="arcade-btn p-2 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white cursor-pointer"
+            >
+              {audioSettings.muted ? <VolumeX className="w-4 h-4 text-rose-500" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={handlePause}
+              aria-label="Pause game"
+              className="arcade-btn flex items-center gap-1 px-3 py-2 bg-amber-300 text-slate-950 font-arcade text-sm font-bold cursor-pointer"
+            >
+              <Pause className="w-4 h-4" />
+              <span className="hidden sm:inline">Pause</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Playable Canvas Stage */}
+      <main className="flex-1 flex flex-col items-center justify-center p-2 sm:p-4 gap-3">
+        {micDisconnectedWarning && (
+          <div className="w-full max-w-5xl px-3 py-2 bg-amber-100 dark:bg-amber-950/60 border-2 border-amber-500 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <span>{micError || 'Microphone unavailable — use Space, Up Arrow, or hold screen to climb.'}</span>
+            <button
+              type="button"
+              onClick={() => onSelectControlMode('manual')}
+              className="underline font-bold cursor-pointer"
+            >
+              Switch to Manual Mode
+            </button>
+          </div>
+        )}
+
+        <div className="w-full max-w-5xl flex items-center justify-center">
+          <div
+            className="relative w-full aspect-video max-h-[calc(100dvh-165px)] arcade-panel overflow-hidden bg-sky-500 dark:bg-slate-900 touch-none"
+            onPointerDown={startTouchClimb}
+            onPointerUp={stopTouchClimb}
+            onPointerLeave={stopTouchClimb}
+            onPointerCancel={stopTouchClimb}
+          >
+            <canvas
+              ref={canvasRef}
+              width={STAGE_WIDTH}
+              height={STAGE_HEIGHT}
+              className="w-full h-full object-contain block pixelated"
+              aria-label="SkyScrambler gameplay canvas"
+            />
+          </div>
+        </div>
+
+        {/* Bottom Accessible Control Bar for Touch & Quick Mode Switch */}
+        <div className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+            <button
+              type="button"
+              onClick={() => onSelectControlMode(controlMode === 'voice' ? 'manual' : 'voice')}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 border-2 border-slate-900 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold cursor-pointer"
+            >
+              {controlMode === 'voice' ? <Mic className="w-3.5 h-3.5 text-sky-500" /> : <Keyboard className="w-3.5 h-3.5 text-amber-500" />}
+              <span>{controlMode === 'voice' ? 'Mode: Voice + Keys' : 'Mode: Keys / Touch'}</span>
+            </button>
+            <span className="hidden md:inline text-slate-600 dark:text-slate-400">
+              Hum to rise · Stop to descend · Space / Up Arrow / Hold screen also climbs · P to pause
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onPointerDown={startTouchClimb}
+            onPointerUp={stopTouchClimb}
+            onPointerLeave={stopTouchClimb}
+            onPointerCancel={stopTouchClimb}
+            className={`arcade-btn flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] font-arcade text-base font-bold touch-none cursor-pointer ${
+              climbingTouch
+                ? 'bg-emerald-400 text-slate-950'
+                : 'bg-sky-500 text-white hover:bg-sky-400'
+            }`}
+          >
+            <ArrowUp className="w-5 h-5" />
+            <span>Hold to Climb</span>
+          </button>
+        </div>
+      </main>
+
+      {/* Pause Overlay */}
+      <PauseModal
+        open={hud.phase === 'paused'}
+        sensitivity={sensitivity}
+        onSensitivityChange={onSensitivityChange}
+        audioSettings={audioSettings}
+        onAudioChange={onAudioChange}
+        onToggleMute={onToggleMute}
+        onResume={handleResume}
+        onRestart={handleRestart}
+        onMainMenu={handleMenu}
+      />
+
+      {/* Game Over Overlay */}
+      <GameOverScreen
+        open={hud.phase === 'gameover'}
+        score={hud.score}
+        highScore={hud.highScore}
+        isNewRecord={hud.isNewRecord}
+        survivalSeconds={hud.survivalSeconds}
+        missilesDodged={hud.missilesDodged}
+        difficulty={difficulty}
+        crashMessage={hud.crashMessage}
+        onRetry={handleRestart}
+        onMainMenu={handleMenu}
+      />
+    </div>
+  );
+};
