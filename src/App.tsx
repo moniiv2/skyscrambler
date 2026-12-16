@@ -88,12 +88,17 @@ export default function App() {
     soundEngine.unlock();
     soundEngine.playSfx('click');
     setControlMode(mode);
+    if (mode === 'manual') {
+      voiceDetector.stop();
+    } else if (voiceDetector.getStatus() === 'idle' || voiceDetector.getStatus() === 'disconnected') {
+      void voiceDetector.requestMicrophone();
+    }
   }, []);
 
   const handleStartGame = useCallback(async () => {
     soundEngine.unlock();
     soundEngine.playSfx('startup');
-    if (controlMode === 'voice' && voiceDetector.getStatus() !== 'listening') {
+    if (controlMode === 'voice') {
       await voiceDetector.requestMicrophone();
     }
     setScreen('playing');

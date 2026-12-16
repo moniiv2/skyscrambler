@@ -47,13 +47,31 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
   const percent = Math.min(100, Math.round(voiceLevel * 100));
   const thresholdPercent = Math.min(95, Math.max(5, Math.round(voiceThreshold * 100)));
 
+  const compactLabel = isListening
+    ? voiceActive
+      ? 'Voice'
+      : 'Silent'
+    : STATUS_LABELS[micStatus];
+
+  const fullStatusLabel = isListening
+    ? voiceActive
+      ? 'Mic Active · Voice Detected'
+      : 'Mic Active · Silence'
+    : STATUS_LABELS[micStatus];
+
   if (compact) {
     return (
       <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           onClick={onRequestMic}
-          title={isListening ? 'Microphone active' : 'Enable microphone'}
+          title={
+            isListening
+              ? voiceActive
+                ? 'Microphone active: voice detected'
+                : 'Microphone active: waiting for voice'
+              : 'Enable microphone'
+          }
           className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold border-2 border-slate-900 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             isListening
               ? voiceActive
@@ -63,7 +81,7 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
           }`}
         >
           {isListening ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-          <span>{STATUS_LABELS[micStatus]}</span>
+          <span>{compactLabel}</span>
         </button>
 
         <div
@@ -71,7 +89,7 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
           aria-label={`Voice level ${percent}%`}
         >
           <div
-            className={`h-full transition-[width] duration-75 ${
+            className={`h-full ${
               voiceActive ? 'bg-emerald-500' : 'bg-sky-500'
             }`}
             style={{ width: `${percent}%` }}
@@ -91,14 +109,20 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           {isListening ? (
-            <Mic className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <Mic
+              className={`w-4 h-4 shrink-0 ${
+                voiceActive
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-sky-600 dark:text-sky-400'
+              }`}
+            />
           ) : hasIssue ? (
             <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
           ) : (
             <MicOff className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
           )}
           <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Voice Status: {STATUS_LABELS[micStatus]}
+            {fullStatusLabel}
           </span>
         </div>
 
@@ -123,7 +147,13 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
       {/* Live audio level meter with threshold pin */}
       <div>
         <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300 mb-1">
-          <span>{voiceActive ? 'Climbing! Voice detected' : 'Hum or speak to test lift'}</span>
+          <span>
+            {!isListening
+              ? 'Enable mic to test your voice'
+              : voiceActive
+                ? 'Voice Detected — Climbing!'
+                : 'Silence — Plane Descends'}
+          </span>
           <span className="font-mono-tabular">{percent}%</span>
         </div>
         <div
@@ -135,7 +165,7 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
           aria-label="Live microphone volume meter"
         >
           <div
-            className={`h-full transition-[width] duration-75 ${
+            className={`h-full ${
               voiceActive ? 'bg-emerald-500' : 'bg-sky-500'
             }`}
             style={{ width: `${percent}%` }}

@@ -367,6 +367,7 @@ export class SkyScramblerEngine {
       this.phase = this.phaseBeforePause;
       this.lastTimestamp = performance.now();
       soundEngine.startMusic();
+      void voiceDetector.ensureRunning();
       this.emitHud();
     }
   }
@@ -384,7 +385,7 @@ export class SkyScramblerEngine {
 
     if (this.phase === 'paused' || this.phase === 'gameover') {
       this.hudEmitAccum += dt;
-      if (this.hudEmitAccum >= 0.06) {
+      if (this.hudEmitAccum >= 0.04) {
         this.hudEmitAccum = 0;
         this.emitHud();
       }
@@ -419,7 +420,7 @@ export class SkyScramblerEngine {
     }
 
     this.hudEmitAccum += dt;
-    if (this.hudEmitAccum >= 0.05) {
+    if (this.hudEmitAccum >= 0.033) {
       this.hudEmitAccum = 0;
       this.emitHud();
     }

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Pause, Volume2, VolumeX, ArrowUp, Sun, Moon, Mic, Keyboard } from 'lucide-react';
 import { soundEngine } from '../audio/soundEngine';
+import { voiceDetector } from '../audio/voiceDetector';
 import { DIFFICULTIES } from '../config/difficulties';
 import { SkyScramblerEngine, STAGE_HEIGHT, STAGE_WIDTH } from '../game/engine';
 import {
@@ -171,6 +172,7 @@ export const GameView: React.FC<GameViewProps> = ({
 
   const startTouchClimb = () => {
     soundEngine.unlock();
+    void voiceDetector.ensureRunning();
     setClimbingTouch(true);
     engineRef.current?.setPointerClimb(true);
   };
@@ -183,6 +185,7 @@ export const GameView: React.FC<GameViewProps> = ({
   const handleRestart = () => {
     soundEngine.playSfx('click');
     soundEngine.stopMusic();
+    void voiceDetector.ensureRunning();
     engineRef.current?.reset(difficulty);
   };
 
@@ -193,6 +196,7 @@ export const GameView: React.FC<GameViewProps> = ({
 
   const handleResume = () => {
     soundEngine.playSfx('click');
+    void voiceDetector.ensureRunning();
     engineRef.current?.resume();
   };
 
