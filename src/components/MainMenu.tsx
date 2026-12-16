@@ -19,6 +19,7 @@ import {
   ThemeMode,
 } from '../types/game';
 import { PixelPlaneLogo } from './PixelPlaneLogo';
+import { PWAInstallButton } from './PWAInstallButton';
 import { SoundControls } from './SoundControls';
 import { VoiceMeter } from './VoiceMeter';
 
@@ -150,6 +151,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <PWAInstallButton />
+
             <button
               type="button"
               onClick={onOpenHowToPlay}

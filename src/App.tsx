@@ -4,6 +4,7 @@ import { loadSensitivity, voiceDetector } from './audio/voiceDetector';
 import { GameView } from './components/GameView';
 import { HowToPlayModal } from './components/HowToPlayModal';
 import { MainMenu } from './components/MainMenu';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { useTheme } from './hooks/useTheme';
 import {
   AudioSettings,
@@ -159,6 +160,7 @@ export default function App() {
       )}
 
       <HowToPlayModal open={howToPlayOpen} onClose={() => setHowToPlayOpen(false)} />
+      <OfflineIndicator />
     </>
   );
 }
