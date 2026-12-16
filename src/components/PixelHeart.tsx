@@ -3,16 +3,17 @@ import React from 'react';
 interface PixelHeartProps {
   filled: boolean;
   size?: number;
+  className?: string;
 }
 
-export const PixelHeart: React.FC<PixelHeartProps> = ({ filled, size = 24 }) => {
+export const PixelHeart: React.FC<PixelHeartProps> = ({ filled, size = 24, className = '' }) => {
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 11 10"
       shapeRendering="crispEdges"
-      className="pixelated shrink-0"
+      className={`pixelated shrink-0 ${className}`}
       aria-hidden="true"
     >
       {/* Dark outline */}

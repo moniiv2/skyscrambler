@@ -20,10 +20,11 @@ export const PWAInstallButton: React.FC = () => {
           soundEngine.playSfx('click');
           void install();
         }}
-        className="arcade-btn flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-semibold bg-sky-500 hover:bg-sky-400 text-white whitespace-nowrap shrink-0 cursor-pointer"
+        className="arcade-btn flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs sm:text-sm font-semibold bg-sky-500 hover:bg-sky-400 text-white whitespace-nowrap shrink-0 cursor-pointer"
       >
-        <Download className="w-4 h-4" />
-        <span>Install App</span>
+        <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+        <span className="hidden sm:inline">Install App</span>
+        <span className="sm:hidden">Install</span>
       </button>
     );
   }
@@ -38,9 +39,9 @@ export const PWAInstallButton: React.FC = () => {
             soundEngine.playSfx('click');
             setShowIOSGuide(true);
           }}
-          className="arcade-btn flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-semibold bg-sky-500 hover:bg-sky-400 text-white whitespace-nowrap shrink-0 cursor-pointer"
+          className="arcade-btn flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs sm:text-sm font-semibold bg-sky-500 hover:bg-sky-400 text-white whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <Download className="w-4 h-4" />
+          <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           <span>Install</span>
         </button>
 

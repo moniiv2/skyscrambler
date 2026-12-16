@@ -61,7 +61,7 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
 
   if (compact) {
     return (
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
         <button
           type="button"
           onClick={onRequestMic}
@@ -72,7 +72,7 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
                 : 'Microphone active: waiting for voice'
               : 'Enable microphone'
           }
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold border-2 border-slate-900 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          className={`flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 text-[11px] sm:text-xs font-semibold border-2 border-slate-900 dark:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             isListening
               ? voiceActive
                 ? 'bg-emerald-500 text-slate-950'
@@ -80,12 +80,12 @@ export const VoiceMeter: React.FC<VoiceMeterProps> = ({
               : 'bg-amber-100 dark:bg-slate-800 text-slate-900 dark:text-amber-300'
           }`}
         >
-          {isListening ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+          {isListening ? <Mic className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> : <MicOff className="w-3 h-3 sm:w-3.5 sm:h-3.5" />}
           <span>{compactLabel}</span>
         </button>
 
         <div
-          className="relative w-20 sm:w-28 h-4 bg-slate-200 dark:bg-slate-800 border-2 border-slate-900 dark:border-slate-600 overflow-hidden shrink-0"
+          className="relative w-14 sm:w-28 h-3.5 sm:h-4 bg-slate-200 dark:bg-slate-800 border-2 border-slate-900 dark:border-slate-600 overflow-hidden shrink-0"
           aria-label={`Voice level ${percent}%`}
         >
           <div

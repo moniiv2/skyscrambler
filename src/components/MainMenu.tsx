@@ -141,24 +141,24 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   return (
     <div className="min-h-[100dvh] flex flex-col bg-sky-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
       {/* Top Bar */}
-      <header className="w-full border-b-3 border-slate-900 dark:border-slate-800 bg-white dark:bg-slate-900">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <PixelPlaneLogo size={40} />
-            <span className="font-arcade text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+      <header className="w-full border-b-3 border-slate-900 dark:border-slate-800 bg-white dark:bg-slate-900 pt-[env(safe-area-inset-top)]">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 py-2.5 sm:py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <PixelPlaneLogo size={32} className="sm:w-10 sm:h-10" />
+            <span className="font-arcade text-xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
               SkyScrambler
             </span>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 ml-auto">
             <PWAInstallButton />
 
             <button
               type="button"
               onClick={onOpenHowToPlay}
-              className="arcade-btn flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-semibold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+              className="arcade-btn flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs sm:text-sm font-semibold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <HelpCircle className="w-4 h-4" />
+              <HelpCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span className="hidden sm:inline">How to Play</span>
               <span className="sm:hidden">Rules</span>
             </button>
@@ -167,9 +167,9 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               type="button"
               onClick={onToggleTheme}
               aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="arcade-btn flex items-center gap-1.5 px-3 py-2 text-xs sm:text-sm font-semibold bg-amber-300 dark:bg-slate-800 text-slate-950 dark:text-amber-300 whitespace-nowrap shrink-0 cursor-pointer"
+              className="arcade-btn flex items-center gap-1 sm:gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs sm:text-sm font-semibold bg-amber-300 dark:bg-slate-800 text-slate-950 dark:text-amber-300 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Moon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
               <span className="hidden sm:inline">{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
             </button>
           </div>
@@ -177,7 +177,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-8 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Hero & Launch Panel */}
           <section className="lg:col-span-7 arcade-panel bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5">

@@ -41,6 +41,17 @@ function formatTimer(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function getResponsiveStageWidth(): number {
+  if (
+    typeof window !== 'undefined' &&
+    window.innerWidth < 640 &&
+    window.innerHeight > window.innerWidth
+  ) {
+    return 640;
+  }
+  return STAGE_WIDTH;
+}
+
 export const GameView: React.FC<GameViewProps> = ({
   difficulty,
   theme,
@@ -60,6 +71,7 @@ export const GameView: React.FC<GameViewProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<SkyScramblerEngine | null>(null);
   const [climbingTouch, setClimbingTouch] = useState(false);
+  const [stageWidth, setStageWidth] = useState<number>(() => getResponsiveStageWidth());
 
   const [hud, setHud] = useState<HudSnapshot>({
     phase: 'takeoff',
@@ -84,10 +96,14 @@ export const GameView: React.FC<GameViewProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    const initialWidth = getResponsiveStageWidth();
+    setStageWidth(initialWidth);
+
     const engine = new SkyScramblerEngine(canvas, {
       difficulty,
       theme,
       controlMode,
+      stageWidth: initialWidth,
       onHudUpdate: (snapshot) => setHud(snapshot),
     });
     engineRef.current = engine;
@@ -99,6 +115,22 @@ export const GameView: React.FC<GameViewProps> = ({
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Adapt canvas logical width on mobile portrait vs landscape / desktop
+  useEffect(() => {
+    const handleViewportChange = () => {
+      const nextWidth = getResponsiveStageWidth();
+      setStageWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      engineRef.current?.setStageWidth(nextWidth);
+    };
+
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('orientationchange', handleViewportChange);
+    return () => {
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('orientationchange', handleViewportChange);
+    };
   }, []);
 
   // Keep engine synced with theme & controlMode changes
@@ -218,18 +250,23 @@ export const GameView: React.FC<GameViewProps> = ({
   return (
     <div className="min-h-[100dvh] flex flex-col bg-sky-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 select-none">
       {/* Unobtrusive Top Arcade HUD */}
-      <header className="w-full border-b-3 border-slate-900 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 sm:px-5 py-2">
-        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2 sm:gap-4">
+      <header className="w-full border-b-3 border-slate-900 dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 sm:px-5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 sm:py-2">
+        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 sm:gap-4">
           {/* Hearts & Difficulty */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3">
             <div
               className="flex items-center gap-1"
               aria-label={`Health: ${hud.hearts} of ${hud.maxHearts} hearts`}
             >
               {Array.from({ length: hud.maxHearts }).map((_, idx) => (
-                <PixelHeart key={idx} filled={idx < hud.hearts} size={24} />
+                <PixelHeart
+                  key={idx}
+                  filled={idx < hud.hearts}
+                  size={24}
+                  className="w-5 h-5 sm:w-6 sm:h-6"
+                />
               ))}
-              <span className="ml-1 font-mono-tabular text-xs font-bold text-slate-700 dark:text-slate-300">
+              <span className="ml-0.5 sm:ml-1 font-mono-tabular text-xs font-bold text-slate-700 dark:text-slate-300">
                 {hud.hearts}/{hud.maxHearts}
               </span>
             </div>
@@ -240,12 +277,12 @@ export const GameView: React.FC<GameViewProps> = ({
           </div>
 
           {/* Score & Timer */}
-          <div className="flex items-center gap-4 sm:gap-6">
+          <div className="flex items-center gap-3 sm:gap-6">
             <div className="text-center">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Score
               </div>
-              <div className="font-arcade text-xl sm:text-2xl font-bold font-mono-tabular leading-none">
+              <div className="font-arcade text-lg sm:text-2xl font-bold font-mono-tabular leading-none">
                 {hud.score}
               </div>
             </div>
@@ -254,7 +291,7 @@ export const GameView: React.FC<GameViewProps> = ({
               <div className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Time
               </div>
-              <div className="font-arcade text-xl sm:text-2xl font-bold font-mono-tabular leading-none">
+              <div className="font-arcade text-lg sm:text-2xl font-bold font-mono-tabular leading-none">
                 {formatTimer(hud.survivalSeconds)}
               </div>
             </div>
@@ -270,7 +307,7 @@ export const GameView: React.FC<GameViewProps> = ({
           </div>
 
           {/* Voice Meter + Quick Actions */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <VoiceMeter
               compact
               micStatus={micStatus}
@@ -286,27 +323,31 @@ export const GameView: React.FC<GameViewProps> = ({
               type="button"
               onClick={onToggleTheme}
               aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              className="arcade-btn p-2 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-amber-300 cursor-pointer"
+              className="arcade-btn p-1.5 sm:p-2 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-amber-300 cursor-pointer"
             >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {theme === 'dark' ? <Sun className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Moon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
             </button>
 
             <button
               type="button"
               onClick={onToggleMute}
               aria-label={audioSettings.muted ? 'Unmute audio' : 'Mute audio'}
-              className="arcade-btn p-2 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white cursor-pointer"
+              className="arcade-btn p-1.5 sm:p-2 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white cursor-pointer"
             >
-              {audioSettings.muted ? <VolumeX className="w-4 h-4 text-rose-500" /> : <Volume2 className="w-4 h-4" />}
+              {audioSettings.muted ? (
+                <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-rose-500" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              )}
             </button>
 
             <button
               type="button"
               onClick={handlePause}
               aria-label="Pause game"
-              className="arcade-btn flex items-center gap-1 px-3 py-2 bg-amber-300 text-slate-950 font-arcade text-sm font-bold cursor-pointer"
+              className="arcade-btn flex items-center gap-1 px-2 py-1.5 sm:px-3 sm:py-2 bg-amber-300 text-slate-950 font-arcade text-xs sm:text-sm font-bold cursor-pointer"
             >
-              <Pause className="w-4 h-4" />
+              <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
               <span className="hidden sm:inline">Pause</span>
             </button>
           </div>
@@ -314,7 +355,7 @@ export const GameView: React.FC<GameViewProps> = ({
       </header>
 
       {/* Main Playable Canvas Stage */}
-      <main className="flex-1 flex flex-col items-center justify-center p-2 sm:p-4 gap-3">
+      <main className="flex-1 flex flex-col items-center justify-center px-1.5 py-1.5 sm:p-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] gap-2 sm:gap-3">
         {micDisconnectedWarning && (
           <div className="w-full max-w-5xl px-3 py-2 bg-amber-100 dark:bg-amber-950/60 border-2 border-amber-500 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
             <span>{micError || 'Microphone unavailable — use Space, Up Arrow, or hold screen to climb.'}</span>
@@ -330,7 +371,11 @@ export const GameView: React.FC<GameViewProps> = ({
 
         <div className="w-full max-w-5xl flex items-center justify-center">
           <div
-            className="relative w-full aspect-video max-h-[calc(100dvh-165px)] arcade-panel overflow-hidden bg-sky-500 dark:bg-slate-900 touch-none"
+            style={{
+              aspectRatio: `${stageWidth} / ${STAGE_HEIGHT}`,
+              maxWidth: `min(100%, calc((100dvh - 152px) * ${stageWidth / STAGE_HEIGHT}))`,
+            }}
+            className="relative w-full arcade-panel overflow-hidden bg-sky-500 dark:bg-slate-900 touch-none"
             onPointerDown={startTouchClimb}
             onPointerUp={stopTouchClimb}
             onPointerLeave={stopTouchClimb}
@@ -338,21 +383,21 @@ export const GameView: React.FC<GameViewProps> = ({
           >
             <canvas
               ref={canvasRef}
-              width={STAGE_WIDTH}
+              width={stageWidth}
               height={STAGE_HEIGHT}
-              className="w-full h-full object-contain block pixelated"
+              className="w-full h-full block pixelated"
               aria-label="SkyScrambler gameplay canvas"
             />
           </div>
         </div>
 
         {/* Bottom Accessible Control Bar for Touch & Quick Mode Switch */}
-        <div className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full max-w-5xl flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
             <button
               type="button"
               onClick={() => onSelectControlMode(controlMode === 'voice' ? 'manual' : 'voice')}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 border-2 border-slate-900 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-2 sm:py-1.5 min-h-[44px] sm:min-h-0 border-2 border-slate-900 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold cursor-pointer"
             >
               {controlMode === 'voice' ? <Mic className="w-3.5 h-3.5 text-sky-500" /> : <Keyboard className="w-3.5 h-3.5 text-amber-500" />}
               <span>{controlMode === 'voice' ? 'Mode: Voice + Keys' : 'Mode: Keys / Touch'}</span>
@@ -368,7 +413,7 @@ export const GameView: React.FC<GameViewProps> = ({
             onPointerUp={stopTouchClimb}
             onPointerLeave={stopTouchClimb}
             onPointerCancel={stopTouchClimb}
-            className={`arcade-btn flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] font-arcade text-base font-bold touch-none cursor-pointer ${
+            className={`arcade-btn flex-1 sm:flex-initial flex items-center justify-center gap-2 px-4 sm:px-5 py-2.5 min-h-[44px] font-arcade text-sm sm:text-base font-bold touch-none cursor-pointer ${
               climbingTouch
                 ? 'bg-emerald-400 text-slate-950'
                 : 'bg-sky-500 text-white hover:bg-sky-400'

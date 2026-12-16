@@ -128,6 +128,7 @@ export class SkyScramblerEngine {
   private difficulty: DifficultyConfig;
   private theme: ThemeMode;
   private controlMode: ControlMode;
+  private stageWidth = STAGE_WIDTH;
 
   private phase: GamePhase = 'takeoff';
   private phaseBeforePause: GamePhase = 'flight';
@@ -214,6 +215,7 @@ export class SkyScramblerEngine {
       difficulty: DifficultyId;
       theme: ThemeMode;
       controlMode: ControlMode;
+      stageWidth?: number;
       onHudUpdate: (snapshot: HudSnapshot) => void;
     }
   ) {
@@ -226,25 +228,41 @@ export class SkyScramblerEngine {
     this.difficulty = DIFFICULTIES[options.difficulty];
     this.theme = options.theme;
     this.controlMode = options.controlMode;
+    this.stageWidth = options.stageWidth ?? STAGE_WIDTH;
     this.onHudUpdate = options.onHudUpdate;
 
     this.initBackdrop();
     this.reset();
   }
 
+  private get widthScale(): number {
+    return this.stageWidth / STAGE_WIDTH;
+  }
+
   private initBackdrop(): void {
+    const s = this.widthScale;
     this.clouds = [
-      { x: 90, y: 65, scale: 4, speed: 24 },
-      { x: 340, y: 115, scale: 3, speed: 18 },
-      { x: 610, y: 52, scale: 5, speed: 28 },
-      { x: 840, y: 145, scale: 3, speed: 20 },
+      { x: 90 * s, y: 65, scale: 4, speed: 24 },
+      { x: 340 * s, y: 115, scale: 3, speed: 18 },
+      { x: 610 * s, y: 52, scale: 5, speed: 28 },
+      { x: 840 * s, y: 145, scale: 3, speed: 20 },
     ];
     this.stars = Array.from({ length: 42 }, (_, i) => ({
-      x: ((i * 197) % STAGE_WIDTH),
+      x: (i * 197) % STAGE_WIDTH,
       y: 22 + ((i * 89) % (GROUND_Y - 140)),
       size: i % 3 === 0 ? 4 : 2,
       phase: i * 0.7,
     }));
+  }
+
+  public setStageWidth(width: number): void {
+    const nextWidth = Math.max(540, Math.min(STAGE_WIDTH, Math.round(width)));
+    if (nextWidth === this.stageWidth) return;
+    const ratio = nextWidth / this.stageWidth;
+    this.stageWidth = nextWidth;
+    this.playerX = Math.round(this.playerX * ratio);
+    this.enemyX = Math.min(this.stageWidth - 95, Math.max(this.playerX + 180, this.enemyX * ratio));
+    this.enemyTargetX = Math.min(this.stageWidth - 95, Math.max(this.playerX + 180, this.enemyTargetX * ratio));
   }
 
   public setTheme(theme: ThemeMode): void {
@@ -281,18 +299,19 @@ export class SkyScramblerEngine {
     this.countdownText = '3';
     this.sceneBanner = `${this.difficulty.name.toUpperCase()} — ${this.difficulty.subtitle.toUpperCase()}`;
 
-    this.playerX = 115;
+    const s = this.widthScale;
+    this.playerX = Math.round(115 * s);
     this.playerY = GROUND_Y - 36;
     this.playerVy = 0;
     this.playerAngle = 0;
     this.invulnTimer = 0;
     this.hearts = this.maxHearts;
 
-    this.enemyX = 560;
+    this.enemyX = Math.round(560 * s);
     this.enemyY = GROUND_Y - 38;
     this.enemyVx = 0;
     this.enemyVy = 0;
-    this.enemyTargetX = this.difficulty.enemyBaseX;
+    this.enemyTargetX = Math.round(this.difficulty.enemyBaseX * s);
     this.enemyTargetY = 180;
     this.enemyAngle = 0;
     this.enemyManeuver = 'stalk';
@@ -445,9 +464,10 @@ export class SkyScramblerEngine {
         this.sceneBanner = 'THE ENEMY GOT A HEAD START!';
         soundEngine.playSfx('enemyTakeoff');
       }
+      const s = this.widthScale;
       const t = Math.min(1, (this.takeoffElapsed - 1.6) / 1.8);
       const ease = 1 - Math.pow(1 - t, 2);
-      this.enemyX = 560 + ease * 210;
+      this.enemyX = Math.round((560 + ease * 210) * s);
       this.enemyY = (GROUND_Y - 38) - ease * 265;
       this.enemyAngle = t < 0.85 ? 0.22 : 0.22 * (1 - (t - 0.85) / 0.15);
 
@@ -468,9 +488,10 @@ export class SkyScramblerEngine {
         this.sceneBanner = 'HUM OR PRESS SPACE TO FLY!';
         soundEngine.playSfx('playerTakeoff');
       }
+      const s = this.widthScale;
       const t = Math.min(1, (this.takeoffElapsed - 2.7) / 1.6);
       const ease = 1 - Math.pow(1 - t, 2.2);
-      this.playerX = 115 + ease * 35;
+      this.playerX = Math.round((115 + ease * 35) * s);
       this.playerY = (GROUND_Y - 36) - ease * 195;
       this.playerAngle = t < 0.85 ? -0.24 : -0.24 * (1 - (t - 0.85) / 0.15);
 
@@ -612,36 +633,42 @@ export class SkyScramblerEngine {
     }
 
     // 3. Compute Hunter target coordinates (actively pursues player altitude & closes distance)
+    const s = this.widthScale;
+    const baseEnemyX = this.difficulty.enemyBaseX * s;
+    const minEnemyX = this.difficulty.enemyMinX * s;
+    const maxEnemyX = this.stageWidth - 95;
+    const minStandoff = Math.round(255 * s);
+
     const leadWeight = this.difficulty.id === 'easy' ? 0.08 : this.difficulty.id === 'medium' ? 0.22 : 0.34;
     const playerFutureY = this.playerY + this.playerVy * leadWeight;
 
-    let desiredX = this.difficulty.enemyBaseX;
+    let desiredX = baseEnemyX;
     let desiredY = playerFutureY;
 
     if (this.enemyManeuver === 'close') {
       // Close the gap decisively when player stays put, respecting minimum safe standoff
-      const closeX = Math.max(this.difficulty.enemyMinX, this.playerX + 320);
+      const closeX = Math.max(minEnemyX, this.playerX + Math.round(315 * s));
       desiredX = closeX;
       desiredY = this.playerY; // Lock directly onto player's altitude
     } else if (this.enemyManeuver === 'swoop') {
-      desiredX = Math.max(this.difficulty.enemyMinX + 40, this.difficulty.enemyBaseX - 115);
+      desiredX = Math.max(minEnemyX + Math.round(40 * s), baseEnemyX - Math.round(115 * s));
       desiredY = playerFutureY + this.swoopOffsetY;
     } else if (this.enemyManeuver === 'reposition') {
-      desiredX = Math.min(845, this.difficulty.enemyBaseX + 55);
+      desiredX = Math.min(maxEnemyX - 20, baseEnemyX + Math.round(55 * s));
       desiredY = playerFutureY + Math.sin(this.survivalSeconds * 2.2) * 55;
     } else {
       // Active stalking with subtle tactical weave
       const weave = Math.sin(this.survivalSeconds * 1.9) * (this.difficulty.id === 'easy' ? 52 : 34);
-      desiredX = this.difficulty.enemyBaseX - 30 + Math.cos(this.survivalSeconds * 1.2) * 45;
+      desiredX = baseEnemyX - Math.round(30 * s) + Math.cos(this.survivalSeconds * 1.2) * Math.round(45 * s);
       desiredY = playerFutureY + weave;
     }
 
-    this.enemyTargetX = Math.max(this.playerX + 270, Math.min(855, desiredX));
+    this.enemyTargetX = Math.max(this.playerX + minStandoff, Math.min(maxEnemyX - 10, desiredX));
     this.enemyTargetY = Math.max(48, Math.min(GROUND_Y - 76, desiredY));
 
     // Smooth velocity-driven pursuit (never teleports or snaps)
     const desiredVx = (this.enemyTargetX - this.enemyX) * (this.difficulty.enemyPursuitGain * 0.9);
-    const maxSpeedX = (this.lockOnActive ? 210 : 155) * aggression;
+    const maxSpeedX = (this.lockOnActive ? 210 : 155) * aggression * (0.75 + 0.25 * s);
     const clampedVx = Math.max(-maxSpeedX, Math.min(maxSpeedX, desiredVx));
     this.enemyVx += (clampedVx - this.enemyVx) * Math.min(1, dt * 4.5);
 
@@ -650,7 +677,7 @@ export class SkyScramblerEngine {
     const clampedVy = Math.max(-maxSpeedY, Math.min(maxSpeedY, desiredVy));
     this.enemyVy += (clampedVy - this.enemyVy) * Math.min(1, dt * 5.2);
 
-    this.enemyX = Math.max(this.playerX + 260, Math.min(865, this.enemyX + this.enemyVx * dt));
+    this.enemyX = Math.max(this.playerX + minStandoff, Math.min(maxEnemyX, this.enemyX + this.enemyVx * dt));
     this.enemyY = Math.max(42, Math.min(GROUND_Y - 68, this.enemyY + this.enemyVy * dt));
 
     // Pitch enemy aircraft nose toward player so its intent is visually readable
@@ -712,9 +739,10 @@ export class SkyScramblerEngine {
   }
 
   private computePredictedPlayerY(speedMult: number): number {
-    const launchX = Math.max(this.playerX + 240, this.enemyX - 18);
+    const s = this.widthScale;
+    const launchX = Math.max(this.playerX + Math.round(220 * s), this.enemyX - 18);
     const distX = Math.max(120, launchX - (this.playerX + 26));
-    const speed = this.difficulty.missileSpeed * speedMult;
+    const speed = this.difficulty.missileSpeed * (0.72 + 0.28 * s) * speedMult;
     const travelTime = Math.min(1.4, distX / speed);
     const predicted = this.playerY + 16 + this.playerVy * travelTime * this.difficulty.predictionAccuracy;
     return Math.max(36, Math.min(GROUND_Y - 40, predicted));
@@ -781,9 +809,10 @@ export class SkyScramblerEngine {
 
   private spawnMissile(kind: MissilePattern, targetYOffset = 0, speedMult = 1.0): void {
     // Ensure missile never spawns directly on top of the player
-    const launchX = Math.max(this.playerX + 240, this.enemyX - 18);
+    const s = this.widthScale;
+    const launchX = Math.max(this.playerX + Math.round(220 * s), this.enemyX - 18);
     const launchY = this.enemyY + 18;
-    const speed = this.difficulty.missileSpeed * speedMult;
+    const speed = this.difficulty.missileSpeed * (0.72 + 0.28 * s) * speedMult;
 
     let vx = -speed;
     let vy = 0;
@@ -883,12 +912,13 @@ export class SkyScramblerEngine {
     this.birdCooldown -= dt;
     if (this.birdCooldown <= 0) {
       const birdY = this.randomRange(68, GROUND_Y - 82);
+      const speedScale = 0.75 + 0.25 * this.widthScale;
       this.birds.push({
         id: this.entityIdSeq++,
-        x: STAGE_WIDTH + 30,
+        x: this.stageWidth + 30,
         y: birdY,
         baseY: birdY,
-        speed: this.difficulty.birdSpeed * this.randomRange(0.9, 1.15),
+        speed: this.difficulty.birdSpeed * speedScale * this.randomRange(0.9, 1.15),
         age: 0,
         wingTimer: 0,
         wingUp: true,
@@ -1037,11 +1067,11 @@ export class SkyScramblerEngine {
   }
 
   private scrollWorld(dt: number, speed: number): void {
-    this.scrollX = (this.scrollX + speed * dt) % STAGE_WIDTH;
+    this.scrollX = (this.scrollX + speed * dt) % this.stageWidth;
     for (const c of this.clouds) {
       c.x -= (c.speed + speed * 0.14) * dt;
       if (c.x < -120) {
-        c.x = STAGE_WIDTH + 40;
+        c.x = this.stageWidth + 40;
         c.y = this.randomRange(34, 185);
       }
     }
@@ -1118,16 +1148,18 @@ export class SkyScramblerEngine {
     // 2. Stars (dark mode) & Clouds
     if (isDark) {
       for (const s of this.stars) {
+        if (s.x > this.stageWidth) continue;
         const twinkle = Math.sin(this.survivalSeconds * 3 + s.phase) > 0.3 ? 1 : 0.45;
         ctx.fillStyle = `rgba(224, 242, 254, ${twinkle})`;
         ctx.fillRect(s.x, s.y, s.size, s.size);
       }
     } else {
       // Retro pixel sun
+      const sunX = this.stageWidth - 170;
       ctx.fillStyle = '#FDE047';
-      ctx.fillRect(790, 44, 48, 48);
+      ctx.fillRect(sunX, 44, 48, 48);
       ctx.fillStyle = '#FEF08A';
-      ctx.fillRect(796, 50, 36, 36);
+      ctx.fillRect(sunX + 6, 50, 36, 36);
     }
 
     for (const c of this.clouds) {
@@ -1246,7 +1278,7 @@ export class SkyScramblerEngine {
     const bandHeight = Math.ceil(GROUND_Y / bands.length);
     for (let i = 0; i < bands.length; i++) {
       ctx.fillStyle = bands[i];
-      ctx.fillRect(0, i * bandHeight, STAGE_WIDTH, bandHeight + 1);
+      ctx.fillRect(0, i * bandHeight, this.stageWidth, bandHeight + 1);
     }
   }
 
@@ -1254,7 +1286,7 @@ export class SkyScramblerEngine {
     // Distant pixel hills
     const hillOffset = Math.floor((this.scrollX * 0.35) % 240);
     ctx.fillStyle = isDark ? '#1E293B' : '#64748B';
-    for (let x = -240; x < STAGE_WIDTH + 240; x += 240) {
+    for (let x = -240; x < this.stageWidth + 240; x += 240) {
       const bx = x - hillOffset;
       ctx.fillRect(bx + 20, GROUND_Y - 36, 120, 36);
       ctx.fillRect(bx + 44, GROUND_Y - 56, 72, 20);
@@ -1263,18 +1295,18 @@ export class SkyScramblerEngine {
 
     // Grass strip
     ctx.fillStyle = isDark ? '#065F46' : '#16A34A';
-    ctx.fillRect(0, GROUND_Y, STAGE_WIDTH, 16);
+    ctx.fillRect(0, GROUND_Y, this.stageWidth, 16);
     ctx.fillStyle = isDark ? '#047857' : '#22C55E';
-    ctx.fillRect(0, GROUND_Y, STAGE_WIDTH, 6);
+    ctx.fillRect(0, GROUND_Y, this.stageWidth, 6);
 
     // Runway / Earth below grass
     ctx.fillStyle = isDark ? '#1E293B' : '#334155';
-    ctx.fillRect(0, GROUND_Y + 16, STAGE_WIDTH, STAGE_HEIGHT - (GROUND_Y + 16));
+    ctx.fillRect(0, GROUND_Y + 16, this.stageWidth, STAGE_HEIGHT - (GROUND_Y + 16));
 
     // Scrolling dashed runway stripes
     const stripeOffset = Math.floor(this.scrollX % 96);
     ctx.fillStyle = isDark ? '#38BDF8' : '#F8FAFC';
-    for (let x = -96; x < STAGE_WIDTH + 96; x += 96) {
+    for (let x = -96; x < this.stageWidth + 96; x += 96) {
       ctx.fillRect(x - stripeOffset, GROUND_Y + 32, 48, 6);
     }
   }
@@ -1292,19 +1324,20 @@ export class SkyScramblerEngine {
   private renderCanvasBanner(ctx: CanvasRenderingContext2D, isDark: boolean): void {
     ctx.save();
     ctx.textAlign = 'center';
+    const centerX = this.stageWidth / 2;
 
     if (this.countdownText) {
       ctx.font = 'bold 48px "Pixelify Sans", monospace';
       const ty = 138;
       ctx.fillStyle = '#0F172A';
-      ctx.fillText(this.countdownText, STAGE_WIDTH / 2 + 4, ty + 4);
+      ctx.fillText(this.countdownText, centerX + 4, ty + 4);
       ctx.fillStyle = '#FACC15';
-      ctx.fillText(this.countdownText, STAGE_WIDTH / 2, ty);
+      ctx.fillText(this.countdownText, centerX, ty);
     }
 
     if (this.sceneBanner) {
-      const boxW = Math.min(540, this.sceneBanner.length * 14 + 48);
-      const boxX = (STAGE_WIDTH - boxW) / 2;
+      const boxW = Math.min(this.stageWidth - 32, Math.min(540, this.sceneBanner.length * 14 + 48));
+      const boxX = (this.stageWidth - boxW) / 2;
       const boxY = this.countdownText ? 156 : 92;
 
       ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.92)';
@@ -1313,9 +1346,9 @@ export class SkyScramblerEngine {
       ctx.lineWidth = 3;
       ctx.strokeRect(boxX, boxY, boxW, 38);
 
-      ctx.font = 'bold 20px "Pixelify Sans", monospace';
+      ctx.font = 'bold 18px "Pixelify Sans", monospace';
       ctx.fillStyle = isDark ? '#F8FAFC' : '#0F172A';
-      ctx.fillText(this.sceneBanner, STAGE_WIDTH / 2, boxY + 26);
+      ctx.fillText(this.sceneBanner, centerX, boxY + 25);
     }
     ctx.restore();
   }
