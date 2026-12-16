@@ -18,7 +18,7 @@ export type MicStatus =
   | 'disconnected'
   | 'error';
 
-export type MissilePattern = 'straight' | 'aimed' | 'wave' | 'seeker';
+export type MissilePattern = 'straight' | 'aimed' | 'predictive' | 'wave' | 'seeker';
 
 export interface DifficultyConfig {
   id: DifficultyId;
@@ -38,6 +38,14 @@ export interface DifficultyConfig {
   maxClimbSpeed: number;
   allowedPatterns: MissilePattern[];
   burstChance: number;
+  comboChance: number;
+  enemyPursuitGain: number;
+  enemyMaxSpeedY: number;
+  enemyBaseX: number;
+  enemyMinX: number;
+  predictionAccuracy: number;
+  campThresholdSec: number;
+  telegraphSec: number;
   scoreMultiplier: number;
   bulletsSummary: string[];
 }

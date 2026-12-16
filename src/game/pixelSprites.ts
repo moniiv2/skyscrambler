@@ -1,5 +1,7 @@
 // Crisp pixel-art sprite matrices & offscreen canvas cache for 60fps arcade rendering
 
+import { MissilePattern } from '../types/game';
+
 type Palette = Record<string, string>;
 
 const spriteCache = new Map<string, HTMLCanvasElement>();
@@ -126,7 +128,7 @@ const MISSILE_MATRIX = [
   '.........RR.',
 ];
 
-const MISSILE_PALETTES: Record<'straight' | 'aimed' | 'wave' | 'seeker', Palette> = {
+const MISSILE_PALETTES: Record<MissilePattern, Palette> = {
   straight: {
     T: '#EF4444',
     W: '#F1F5F9',
@@ -138,6 +140,12 @@ const MISSILE_PALETTES: Record<'straight' | 'aimed' | 'wave' | 'seeker', Palette
     W: '#CBD5E1',
     R: '#EA580C',
     F: '#FDE047',
+  },
+  predictive: {
+    T: '#FACC15',
+    W: '#FEF9C3',
+    R: '#0EA5E9',
+    F: '#F97316',
   },
   wave: {
     T: '#A855F7',
@@ -246,7 +254,7 @@ export function drawMissileSprite(
   x: number,
   y: number,
   scale: number,
-  kind: 'straight' | 'aimed' | 'wave' | 'seeker',
+  kind: MissilePattern,
   angleRad: number
 ): void {
   const sprite = getSpriteCanvas(`missile_${kind}`, MISSILE_MATRIX, MISSILE_PALETTES[kind], scale);

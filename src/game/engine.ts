@@ -159,17 +159,28 @@ export class SkyScramblerEngine {
   private lastVoiceThreshold = 0.25;
   private lastVoiceActive = false;
 
-  // Enemy state
+  // Enemy Hunter AI state
   private enemyX = 560;
   private enemyY = GROUND_Y - 38;
+  private enemyVx = 0;
+  private enemyVy = 0;
+  private enemyTargetX = 760;
   private enemyTargetY = 180;
   private enemyAngle = 0;
   private enemyBurnerTimer = 0;
   private enemyBurnerFrame = 0;
-  private attackCooldown = 1.6;
+  private enemyManeuver: 'stalk' | 'close' | 'swoop' | 'reposition' = 'stalk';
+  private enemyManeuverTimer = 2.5;
+  private swoopOffsetY = 0;
+
+  // Anti-camping & strategic targeting state
+  private campAnchorY = 250;
+  private campTimer = 0;
+  private lockOnActive = false;
+  private attackCooldown = 1.5;
   private telegraphTimer = 0;
-  private pendingBurst = 0;
-  private pendingBurstDelay = 0;
+  private telegraphTargetY = 250;
+  private queuedShots: { delay: number; kind: MissilePattern; targetYOffset: number; speedMult: number }[] = [];
 
   // World & Obstacles
   private scrollX = 0;
@@ -279,12 +290,22 @@ export class SkyScramblerEngine {
 
     this.enemyX = 560;
     this.enemyY = GROUND_Y - 38;
+    this.enemyVx = 0;
+    this.enemyVy = 0;
+    this.enemyTargetX = this.difficulty.enemyBaseX;
     this.enemyTargetY = 180;
     this.enemyAngle = 0;
+    this.enemyManeuver = 'stalk';
+    this.enemyManeuverTimer = 2.2;
+    this.swoopOffsetY = 0;
+
+    this.campAnchorY = 250;
+    this.campTimer = 0;
+    this.lockOnActive = false;
     this.attackCooldown = this.difficulty.missileIntervalMin;
     this.telegraphTimer = 0;
-    this.pendingBurst = 0;
-    this.pendingBurstDelay = 0;
+    this.telegraphTargetY = 250;
+    this.queuedShots = [];
 
     this.missiles = [];
     this.birds = [];
@@ -464,6 +485,8 @@ export class SkyScramblerEngine {
       this.sceneBanner = 'SURVIVE THE SKY!';
       this.playerAngle = 0;
       this.enemyAngle = 0;
+      this.campAnchorY = this.playerY;
+      this.campTimer = 0;
       soundEngine.playSfx('countdownGo');
       soundEngine.startMusic();
       this.emitHud();
@@ -546,69 +569,237 @@ export class SkyScramblerEngine {
   }
 
   private updateEnemy(dt: number): void {
-    // Enemy bobs smoothly on the right flank
-    const waveOffset = Math.sin(this.survivalSeconds * 1.45) * 85;
-    const followPlayer = this.difficulty.id === 'easy' ? 190 : this.playerY * 0.55 + 85;
-    this.enemyTargetY = Math.max(60, Math.min(GROUND_Y - 90, followPlayer + waveOffset));
-    this.enemyY += (this.enemyTargetY - this.enemyY) * Math.min(1, dt * 2.1);
-    this.enemyX = 768 + Math.cos(this.survivalSeconds * 1.1) * 28;
-    this.enemyAngle = Math.max(-0.18, Math.min(0.18, (this.enemyTargetY - this.enemyY) * 0.002));
-
-    if (Math.random() < 0.35) {
-      this.spawnParticle(this.enemyX + 68, this.enemyY + 20, 130, (Math.random() - 0.5) * 20, 4, '#FB923C', 0.25);
+    // 1. Track player predictability / stationary camping
+    const distFromAnchor = Math.abs(this.playerY - this.campAnchorY);
+    if (distFromAnchor < 34) {
+      // Ground-hugging or parking triggers faster hunter lock-on
+      const groundPenalty = this.playerY >= GROUND_Y - 54 ? 1.5 : 1.0;
+      this.campTimer += dt * groundPenalty;
+    } else {
+      this.campAnchorY += (this.playerY - this.campAnchorY) * Math.min(1, dt * 6);
+      this.campTimer = Math.max(0, this.campTimer - dt * 2.1);
     }
 
-    // Handle staggered twin burst
-    if (this.pendingBurst > 0) {
-      this.pendingBurstDelay -= dt;
-      if (this.pendingBurstDelay <= 0) {
-        this.pendingBurst--;
-        this.pendingBurstDelay = 0.28;
-        this.spawnMissile();
+    const wasLocked = this.lockOnActive;
+    this.lockOnActive = this.campTimer >= this.difficulty.campThresholdSec;
+    if (this.lockOnActive && !wasLocked) {
+      soundEngine.playSfx('warning');
+    }
+
+    // Gradual aggression scaling over survival time (capped so game stays fair)
+    const aggression = Math.min(1.28, 1 + this.survivalSeconds / 150);
+
+    // 2. Choose & update Enemy Hunter maneuver state
+    this.enemyManeuverTimer -= dt;
+    if (this.lockOnActive) {
+      this.enemyManeuver = 'close';
+    } else if (this.enemyManeuverTimer <= 0) {
+      const roll = Math.random();
+      if (roll < 0.42) {
+        this.enemyManeuver = 'stalk';
+        this.enemyManeuverTimer = this.randomRange(2.0, 3.4);
+        this.swoopOffsetY = 0;
+      } else if (roll < 0.76) {
+        this.enemyManeuver = 'swoop';
+        this.enemyManeuverTimer = this.randomRange(1.5, 2.5);
+        this.swoopOffsetY = (Math.random() < 0.5 ? -1 : 1) * this.randomRange(48, 95);
+      } else {
+        this.enemyManeuver = 'reposition';
+        this.enemyManeuverTimer = this.randomRange(1.3, 2.1);
+        this.swoopOffsetY = 0;
       }
     }
 
-    // Telegraph before firing so players can react fairly
+    // 3. Compute Hunter target coordinates (actively pursues player altitude & closes distance)
+    const leadWeight = this.difficulty.id === 'easy' ? 0.08 : this.difficulty.id === 'medium' ? 0.22 : 0.34;
+    const playerFutureY = this.playerY + this.playerVy * leadWeight;
+
+    let desiredX = this.difficulty.enemyBaseX;
+    let desiredY = playerFutureY;
+
+    if (this.enemyManeuver === 'close') {
+      // Close the gap decisively when player stays put, respecting minimum safe standoff
+      const closeX = Math.max(this.difficulty.enemyMinX, this.playerX + 320);
+      desiredX = closeX;
+      desiredY = this.playerY; // Lock directly onto player's altitude
+    } else if (this.enemyManeuver === 'swoop') {
+      desiredX = Math.max(this.difficulty.enemyMinX + 40, this.difficulty.enemyBaseX - 115);
+      desiredY = playerFutureY + this.swoopOffsetY;
+    } else if (this.enemyManeuver === 'reposition') {
+      desiredX = Math.min(845, this.difficulty.enemyBaseX + 55);
+      desiredY = playerFutureY + Math.sin(this.survivalSeconds * 2.2) * 55;
+    } else {
+      // Active stalking with subtle tactical weave
+      const weave = Math.sin(this.survivalSeconds * 1.9) * (this.difficulty.id === 'easy' ? 52 : 34);
+      desiredX = this.difficulty.enemyBaseX - 30 + Math.cos(this.survivalSeconds * 1.2) * 45;
+      desiredY = playerFutureY + weave;
+    }
+
+    this.enemyTargetX = Math.max(this.playerX + 270, Math.min(855, desiredX));
+    this.enemyTargetY = Math.max(48, Math.min(GROUND_Y - 76, desiredY));
+
+    // Smooth velocity-driven pursuit (never teleports or snaps)
+    const desiredVx = (this.enemyTargetX - this.enemyX) * (this.difficulty.enemyPursuitGain * 0.9);
+    const maxSpeedX = (this.lockOnActive ? 210 : 155) * aggression;
+    const clampedVx = Math.max(-maxSpeedX, Math.min(maxSpeedX, desiredVx));
+    this.enemyVx += (clampedVx - this.enemyVx) * Math.min(1, dt * 4.5);
+
+    const desiredVy = (this.enemyTargetY - this.enemyY) * this.difficulty.enemyPursuitGain * aggression;
+    const maxSpeedY = this.difficulty.enemyMaxSpeedY * aggression * (this.lockOnActive ? 1.15 : 1);
+    const clampedVy = Math.max(-maxSpeedY, Math.min(maxSpeedY, desiredVy));
+    this.enemyVy += (clampedVy - this.enemyVy) * Math.min(1, dt * 5.2);
+
+    this.enemyX = Math.max(this.playerX + 260, Math.min(865, this.enemyX + this.enemyVx * dt));
+    this.enemyY = Math.max(42, Math.min(GROUND_Y - 68, this.enemyY + this.enemyVy * dt));
+
+    // Pitch enemy aircraft nose toward player so its intent is visually readable
+    const dxToPlayer = Math.max(120, this.enemyX - this.playerX);
+    const dyToPlayer = this.playerY - this.enemyY;
+    const aimAngle = Math.max(-0.26, Math.min(0.26, Math.atan2(dyToPlayer, dxToPlayer) * -0.75));
+    const bankAngle = Math.max(-0.18, Math.min(0.18, (this.enemyVy / 280) * 0.18));
+    const targetAngle = aimAngle * 0.65 + bankAngle * 0.35;
+    this.enemyAngle += (targetAngle - this.enemyAngle) * Math.min(1, dt * 7);
+
+    // Thruster exhaust trails (brighter & denser when closing in or maneuvering hard)
+    const boosting = this.lockOnActive || this.enemyVx < -35 || Math.abs(this.enemyVy) > 105;
+    if (Math.random() < (boosting ? 0.8 : 0.38)) {
+      this.spawnParticle(
+        this.enemyX + 58,
+        this.enemyY + 18,
+        boosting ? 175 : 125,
+        (Math.random() - 0.5) * 24,
+        boosting ? 6 : 4,
+        boosting ? '#FACC15' : '#FB923C',
+        boosting ? 0.32 : 0.24
+      );
+    }
+
+    // 4. Process queued follow-up shots (staggered bursts / pincers)
+    for (let i = this.queuedShots.length - 1; i >= 0; i--) {
+      this.queuedShots[i].delay -= dt;
+      if (this.queuedShots[i].delay <= 0) {
+        const shot = this.queuedShots.splice(i, 1)[0];
+        this.spawnMissile(shot.kind, shot.targetYOffset, shot.speedMult);
+      }
+    }
+
+    // 5. Telegraph countdown before launching an attack
     if (this.telegraphTimer > 0) {
       this.telegraphTimer -= dt;
+      // Keep telegraph reticle loosely tracking player until launch
+      this.telegraphTargetY = this.computePredictedPlayerY(1.0);
       if (this.telegraphTimer <= 0) {
-        this.spawnMissile();
-        if (Math.random() < this.difficulty.burstChance) {
-          this.pendingBurst = 1;
-          this.pendingBurstDelay = 0.26;
-        }
-        this.attackCooldown = this.randomRange(
-          this.difficulty.missileIntervalMin,
-          this.difficulty.missileIntervalMax
-        );
+        this.executeStrategicAttack();
+        const intervalScale = 1 / Math.min(1.22, aggression);
+        const rawMin = this.difficulty.missileIntervalMin * intervalScale;
+        const rawMax = this.difficulty.missileIntervalMax * intervalScale;
+        const comboRecovery = this.queuedShots.length > 0 ? 0.38 : 0;
+        const campPressure = this.lockOnActive ? 0.8 : 1.0;
+        this.attackCooldown = this.randomRange(rawMin, rawMax) * campPressure + comboRecovery;
       }
       return;
     }
 
     this.attackCooldown -= dt;
-    if (this.attackCooldown <= 0) {
-      this.telegraphTimer = this.difficulty.id === 'hard' ? 0.36 : 0.48;
+    if (this.attackCooldown <= 0 && this.queuedShots.length === 0) {
+      this.telegraphTimer = this.lockOnActive
+        ? Math.max(0.32, this.difficulty.telegraphSec * 0.85)
+        : this.difficulty.telegraphSec;
+      this.telegraphTargetY = this.computePredictedPlayerY(1.0);
       soundEngine.playSfx('warning');
     }
   }
 
-  private spawnMissile(): void {
-    const patterns = this.difficulty.allowedPatterns;
-    const kind = patterns[Math.floor(Math.random() * patterns.length)];
+  private computePredictedPlayerY(speedMult: number): number {
+    const launchX = Math.max(this.playerX + 240, this.enemyX - 18);
+    const distX = Math.max(120, launchX - (this.playerX + 26));
+    const speed = this.difficulty.missileSpeed * speedMult;
+    const travelTime = Math.min(1.4, distX / speed);
+    const predicted = this.playerY + 16 + this.playerVy * travelTime * this.difficulty.predictionAccuracy;
+    return Math.max(36, Math.min(GROUND_Y - 40, predicted));
+  }
 
-    const launchX = this.enemyX - 18;
+  private executeStrategicAttack(): void {
+    const patterns = this.difficulty.allowedPatterns;
+
+    // If player is camping / stationary, use targeted or bracketing attack to force movement
+    if (this.lockOnActive) {
+      if (this.difficulty.id === 'easy') {
+        this.spawnMissile('aimed', 0, 1.04);
+      } else if (this.difficulty.id === 'medium') {
+        this.spawnMissile('predictive', 0, 1.06);
+        this.queuedShots.push({ delay: 0.28, kind: 'aimed', targetYOffset: this.playerY > 240 ? -46 : 46, speedMult: 0.96 });
+      } else {
+        // Hard anti-camp pincer bracket forcing climb or dive
+        this.spawnMissile('predictive', -42, 1.05);
+        this.queuedShots.push({ delay: 0.16, kind: 'predictive', targetYOffset: 42, speedMult: 1.05 });
+        this.queuedShots.push({ delay: 0.42, kind: 'seeker', targetYOffset: 0, speedMult: 0.9 });
+      }
+      return;
+    }
+
+    // Decide between combo pattern and single varied shot
+    const useCombo = Math.random() < this.difficulty.comboChance;
+    if (useCombo) {
+      const comboRoll = Math.random();
+      if (comboRoll < 0.45) {
+        // Double-tap: aimed shot + predictive lead shot
+        this.spawnMissile('aimed', 0, 0.96);
+        this.queuedShots.push({ delay: 0.28, kind: 'predictive', targetYOffset: 0, speedMult: 1.08 });
+      } else if (comboRoll < 0.8) {
+        // Speed mix: slower wave/seeker + faster straight/predictive
+        const slowKind: MissilePattern = patterns.includes('seeker') ? 'seeker' : 'wave';
+        this.spawnMissile(slowKind, 0, 0.84);
+        this.queuedShots.push({ delay: 0.34, kind: 'predictive', targetYOffset: 0, speedMult: 1.1 });
+      } else {
+        // Pincer bracket
+        this.spawnMissile('aimed', -38, 1.0);
+        this.queuedShots.push({ delay: 0.22, kind: 'aimed', targetYOffset: 38, speedMult: 1.0 });
+      }
+      return;
+    }
+
+    // Pick single strategic missile with slight speed variety
+    let kind = patterns[Math.floor(Math.random() * patterns.length)];
+    // Bias toward predictive/aimed when player is moving fast vertically
+    if (Math.abs(this.playerVy) > 130 && patterns.includes('predictive') && Math.random() < 0.55) {
+      kind = 'predictive';
+    }
+    const speedMult =
+      kind === 'seeker' || kind === 'wave'
+        ? this.randomRange(0.86, 0.98)
+        : this.randomRange(0.95, 1.12);
+
+    this.spawnMissile(kind, 0, speedMult);
+
+    if (Math.random() < this.difficulty.burstChance) {
+      const followKind: MissilePattern = patterns.includes('predictive') ? 'predictive' : 'aimed';
+      this.queuedShots.push({ delay: 0.26, kind: followKind, targetYOffset: 0, speedMult: 1.0 });
+    }
+  }
+
+  private spawnMissile(kind: MissilePattern, targetYOffset = 0, speedMult = 1.0): void {
+    // Ensure missile never spawns directly on top of the player
+    const launchX = Math.max(this.playerX + 240, this.enemyX - 18);
     const launchY = this.enemyY + 18;
-    const speed = this.difficulty.missileSpeed;
+    const speed = this.difficulty.missileSpeed * speedMult;
 
     let vx = -speed;
     let vy = 0;
 
-    if (kind === 'aimed') {
-      const dx = (this.playerX + 26) - launchX;
-      const dy = (this.playerY + 16) - launchY;
+    if (kind === 'aimed' || kind === 'predictive' || kind === 'seeker') {
+      const targetX = this.playerX + 26;
+      const baseTargetY =
+        kind === 'predictive'
+          ? this.computePredictedPlayerY(speedMult)
+          : this.playerY + 16;
+      const targetY = Math.max(32, Math.min(GROUND_Y - 34, baseTargetY + targetYOffset));
+
+      const dx = targetX - launchX;
+      const dy = targetY - launchY;
       const dist = Math.hypot(dx, dy) || 1;
       vx = (dx / dist) * speed;
-      vy = Math.max(-speed * 0.45, Math.min(speed * 0.45, (dy / dist) * speed));
+      vy = Math.max(-speed * 0.52, Math.min(speed * 0.52, (dy / dist) * speed));
     }
 
     this.missiles.push({
@@ -624,7 +815,7 @@ export class SkyScramblerEngine {
     });
 
     soundEngine.playSfx('missileLaunch');
-    this.spawnParticle(launchX, launchY + 6, -60, 0, 6, '#FACC15', 0.22);
+    this.spawnParticle(launchX, launchY + 6, -70, 0, 6, '#FACC15', 0.24);
   }
 
   private updateMissiles(dt: number): void {
@@ -636,10 +827,11 @@ export class SkyScramblerEngine {
         m.x += m.vx * dt;
         m.y = m.baseY + Math.sin(m.age * 4.5) * 52;
       } else if (m.kind === 'seeker') {
-        if (m.age < 1.35 && m.x > this.playerX + 40) {
-          const desiredVy = (this.playerY + 14 - m.y) * 1.65;
-          const clampedVy = Math.max(-155, Math.min(155, desiredVy));
-          m.vy += (clampedVy - m.vy) * Math.min(1, dt * 3.5);
+        // Gentle bounded homing early in flight so sharp climbs/dives shake it cleanly
+        if (m.age < 1.2 && m.x > this.playerX + 75) {
+          const desiredVy = (this.playerY + 14 - m.y) * 1.45;
+          const clampedVy = Math.max(-145, Math.min(145, desiredVy));
+          m.vy += (clampedVy - m.vy) * Math.min(1, dt * 3.1);
         }
         m.x += m.vx * dt;
         m.y += m.vy * dt;
@@ -653,7 +845,12 @@ export class SkyScramblerEngine {
 
       // Animated missile smoke/spark trail
       if (Math.random() < 0.65) {
-        const trailColor = m.kind === 'wave' || m.kind === 'seeker' ? '#38BDF8' : '#FB923C';
+        const trailColor =
+          m.kind === 'wave' || m.kind === 'seeker'
+            ? '#38BDF8'
+            : m.kind === 'predictive'
+              ? '#FACC15'
+              : '#FB923C';
         this.spawnParticle(m.x + 36, m.y + 8, 60, (Math.random() - 0.5) * 28, 4, trailColor, 0.26);
       }
 
@@ -959,7 +1156,42 @@ export class SkyScramblerEngine {
       drawMissileSprite(ctx, m.x, m.y, 3, m.kind, angle);
     }
 
-    // 7. Enemy Jet + Telegraph Warning Beacon
+    // 7. Enemy Jet + Targeting Sightline & Telegraph Warning Beacon
+    if (this.phase === 'flight' && (this.telegraphTimer > 0 || this.lockOnActive)) {
+      const sightY = this.telegraphTimer > 0 ? this.telegraphTargetY : this.playerY + 16;
+      const flash = Math.floor(this.survivalSeconds * 16) % 2 === 0;
+      ctx.save();
+      ctx.strokeStyle = this.lockOnActive
+        ? flash
+          ? 'rgba(239, 68, 68, 0.72)'
+          : 'rgba(250, 204, 21, 0.68)'
+        : 'rgba(250, 204, 21, 0.48)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.moveTo(Math.round(this.enemyX - 10), Math.round(this.enemyY + 18));
+      ctx.lineTo(Math.round(this.playerX + 26), Math.round(sightY));
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Pixel lock-on corner reticle at targeted altitude
+      const rx = Math.round(this.playerX + 26);
+      const ry = Math.round(sightY);
+      ctx.strokeStyle = this.lockOnActive ? '#EF4444' : '#FACC15';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(rx - 14, ry - 14, 28, 28);
+
+      if (this.lockOnActive) {
+        ctx.font = 'bold 12px "Pixelify Sans", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#0F172A';
+        ctx.fillText('TARGET LOCK! MOVE!', rx + 1, ry - 19);
+        ctx.fillStyle = flash ? '#EF4444' : '#FACC15';
+        ctx.fillText('TARGET LOCK! MOVE!', rx, ry - 20);
+      }
+      ctx.restore();
+    }
+
     drawEnemySprite(ctx, this.enemyX, this.enemyY, 3, this.enemyBurnerFrame, this.enemyAngle);
     if (this.telegraphTimer > 0 && this.phase === 'flight') {
       const flash = Math.floor(this.telegraphTimer * 18) % 2 === 0;
