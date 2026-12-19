@@ -1,16 +1,26 @@
 import { soundEngine } from '../audio/soundEngine';
 import { voiceDetector } from '../audio/voiceDetector';
+import { ARENAS_BY_ID, getArenaForLevel } from '../config/arenas';
 import { DIFFICULTIES } from '../config/difficulties';
 import { ECONOMY_CONFIG } from '../config/economy';
+import { getLevelById } from '../config/levels';
+import { POWER_UPS_BY_ID } from '../config/powerUps';
 import { PLANE_SKINS_BY_ID } from '../config/skins';
 import {
+  ActivePowerUpStatus,
+  ArenaId,
+  CompletedMissionSummary,
   ControlMode,
   DifficultyConfig,
   DifficultyId,
   GamePhase,
   HudSnapshot,
+  LevelConfig,
+  MissionConfig,
+  MissionRuntimeStatus,
   MissilePattern,
   PlaneSkinId,
+  PowerUpId,
   ThemeMode,
 } from '../types/game';
 import {
@@ -106,6 +116,21 @@ interface Star {
   phase: number;
 }
 
+interface Meteor {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  len: number;
+  life: number;
+}
+
+interface RainDrop {
+  x: number;
+  y: number;
+  speed: number;
+}
+
 export function loadHighScore(difficulty: DifficultyId): number {
   try {
     const raw = window.localStorage.getItem(HIGH_SCORE_KEY);
@@ -133,21 +158,39 @@ export function saveHighScore(difficulty: DifficultyId, score: number): boolean 
   return false;
 }
 
+export interface EngineCallbacks {
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onCoinCollected?: (amount: number) => void;
+  onMissionProgress?: (missionId: string, value: number) => void;
+  onMissionCompleted?: (levelId: number, mission: MissionConfig) => {
+    newlyCompleted: boolean;
+    levelCompletedNow: boolean;
+  };
+  onRunFinished?: (score: number, survivalSeconds: number) => void;
+}
+
 export class SkyScramblerEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
-  private onHudUpdate: (snapshot: HudSnapshot) => void;
-  private onCoinCollected?: (amount: number) => void;
+  private callbacks: EngineCallbacks;
 
   private rafId: number | null = null;
   private lastTimestamp = 0;
   private hudEmitAccum = 0;
+  private missionSyncAccum = 0;
 
   private difficulty: DifficultyConfig;
   private theme: ThemeMode;
   private controlMode: ControlMode;
   private skinId: PlaneSkinId;
   private stageWidth = STAGE_WIDTH;
+
+  private activeLevel: LevelConfig | null = null;
+  private activeArenaId: ArenaId = 'training';
+  private completedMissionIds = new Set<string>();
+  private missionValues = new Map<string, number>();
+  private missionsCompletedThisRun: CompletedMissionSummary[] = [];
+  private levelCompletedThisRun = false;
 
   private phase: GamePhase = 'takeoff';
   private phaseBeforePause: GamePhase = 'flight';
@@ -169,7 +212,19 @@ export class SkyScramblerEngine {
   private propFrame = 0;
   private invulnTimer = 0;
   private hearts = 3;
-  private readonly maxHearts = 3;
+  private maxHearts = 3;
+  private tookDamageThisRun = false;
+  private usedPowerUpThisRun = false;
+  private peakSpeedMultiplier = 1;
+  private noHitSeconds = 0;
+  private coinsBeforeHit = 0;
+  private dodgesWithoutPowerUp = 0;
+  private noPowerUpSeconds = 0;
+  private skinSurvivalSeconds = new Map<PlaneSkinId, number>();
+
+  // Power-ups state
+  private shieldActive = false;
+  private activeTimers = new Map<PowerUpId, number>();
 
   // Input state
   private keyClimb = false;
@@ -202,7 +257,7 @@ export class SkyScramblerEngine {
   private telegraphTargetY = 250;
   private queuedShots: { delay: number; kind: MissilePattern; targetYOffset: number; speedMult: number }[] = [];
 
-  // World, Coins & Obstacles
+  // World, Coins, Obstacles & Arena FX
   private scrollX = 0;
   private entityIdSeq = 1;
   private missiles: Missile[] = [];
@@ -214,6 +269,10 @@ export class SkyScramblerEngine {
   private floatingTexts: FloatingText[] = [];
   private clouds: Cloud[] = [];
   private stars: Star[] = [];
+  private rainDrops: RainDrop[] = [];
+  private meteors: Meteor[] = [];
+  private lightningAlpha = 0;
+  private lightningCooldown = 5.5;
 
   // Crash & Revive state
   private crashHitGround = false;
@@ -239,10 +298,10 @@ export class SkyScramblerEngine {
       theme: ThemeMode;
       controlMode: ControlMode;
       skinId?: PlaneSkinId;
+      levelId?: number | null;
+      initialCompletedMissionIds?: string[];
       stageWidth?: number;
-      onHudUpdate: (snapshot: HudSnapshot) => void;
-      onCoinCollected?: (amount: number) => void;
-    }
+    } & EngineCallbacks
   ) {
     this.canvas = canvas;
     const context = canvas.getContext('2d');
@@ -255,8 +314,21 @@ export class SkyScramblerEngine {
     this.controlMode = options.controlMode;
     this.skinId = options.skinId ?? 'classic';
     this.stageWidth = options.stageWidth ?? STAGE_WIDTH;
-    this.onHudUpdate = options.onHudUpdate;
-    this.onCoinCollected = options.onCoinCollected;
+    this.callbacks = {
+      onHudUpdate: options.onHudUpdate,
+      onCoinCollected: options.onCoinCollected,
+      onMissionProgress: options.onMissionProgress,
+      onMissionCompleted: options.onMissionCompleted,
+      onRunFinished: options.onRunFinished,
+    };
+
+    if (options.levelId) {
+      this.activeLevel = getLevelById(options.levelId);
+      this.activeArenaId = this.activeLevel.arenaId;
+    }
+    if (options.initialCompletedMissionIds) {
+      this.completedMissionIds = new Set(options.initialCompletedMissionIds);
+    }
 
     this.initBackdrop();
     this.reset();
@@ -267,9 +339,10 @@ export class SkyScramblerEngine {
   }
 
   private getSpeedMultiplier(): number {
+    const levelBoost = this.activeLevel ? this.activeLevel.speedBoost : 0;
     const extra = Math.min(
-      this.difficulty.maxSpeedMultiplier - 1,
-      this.survivalSeconds * this.difficulty.speedRampRate
+      this.difficulty.maxSpeedMultiplier + levelBoost - 1,
+      this.survivalSeconds * this.difficulty.speedRampRate + levelBoost
     );
     return 1 + Math.max(0, extra);
   }
@@ -282,12 +355,18 @@ export class SkyScramblerEngine {
       { x: 610 * s, y: 52, scale: 5, speed: 28 },
       { x: 840 * s, y: 145, scale: 3, speed: 20 },
     ];
-    this.stars = Array.from({ length: 42 }, (_, i) => ({
+    this.stars = Array.from({ length: 48 }, (_, i) => ({
       x: (i * 197) % STAGE_WIDTH,
       y: 22 + ((i * 89) % (GROUND_Y - 140)),
       size: i % 3 === 0 ? 4 : 2,
       phase: i * 0.7,
     }));
+    this.rainDrops = Array.from({ length: 42 }, (_, i) => ({
+      x: (i * 53) % STAGE_WIDTH,
+      y: (i * 71) % GROUND_Y,
+      speed: 440 + (i % 5) * 45,
+    }));
+    this.meteors = [];
   }
 
   public setStageWidth(width: number): void {
@@ -324,10 +403,72 @@ export class SkyScramblerEngine {
     this.pointerClimb = active;
   }
 
-  public reset(difficultyId?: DifficultyId): void {
+  public syncCompletedMissions(ids: string[]): void {
+    for (const id of ids) {
+      this.completedMissionIds.add(id);
+    }
+  }
+
+  public activatePowerUp(id: PowerUpId): boolean {
+    if (this.phase !== 'flight') return false;
+    const cfg = POWER_UPS_BY_ID[id];
+    if (!cfg) return false;
+
+    if (id === 'extra_heart') {
+      if (this.hearts >= 4) return false;
+      this.maxHearts = Math.max(this.maxHearts, Math.min(4, this.hearts + 1));
+      this.hearts = Math.min(4, this.hearts + 1);
+      this.spawnBurst(this.playerX + 27, this.playerY + 16, 16, ['#EF4444', '#FCA5A5', '#FFFFFF']);
+      this.floatingTexts.push({
+        x: this.playerX + 28,
+        y: this.playerY - 12,
+        text: '+1 HEART!',
+        color: '#EF4444',
+        life: 0.95,
+      });
+    } else if (id === 'shield') {
+      if (this.shieldActive) return false;
+      this.shieldActive = true;
+      this.spawnBurst(this.playerX + 27, this.playerY + 16, 14, ['#22D3EE', '#A5F3FC', '#FFFFFF']);
+      this.floatingTexts.push({
+        x: this.playerX + 28,
+        y: this.playerY - 12,
+        text: 'SHIELD READY!',
+        color: '#22D3EE',
+        life: 0.95,
+      });
+    } else {
+      this.activeTimers.set(id, cfg.durationSec);
+      this.floatingTexts.push({
+        x: this.playerX + 28,
+        y: this.playerY - 12,
+        text: `${cfg.shortName.toUpperCase()} ON!`,
+        color: cfg.color,
+        life: 0.95,
+      });
+      if (id === 'invisibility') {
+        this.lockOnActive = false;
+        this.telegraphTimer = 0;
+        this.campTimer = 0;
+      }
+    }
+
+    this.usedPowerUpThisRun = true;
+    soundEngine.playSfx('powerUp');
+    this.emitHud();
+    return true;
+  }
+
+  public reset(difficultyId?: DifficultyId, levelId?: number | null): void {
     if (difficultyId) {
       this.difficulty = DIFFICULTIES[difficultyId];
     }
+    if (levelId !== undefined) {
+      this.activeLevel = levelId ? getLevelById(levelId) : null;
+      this.activeArenaId = this.activeLevel ? this.activeLevel.arenaId : 'training';
+    }
+
+    const arena = ARENAS_BY_ID[this.activeArenaId] ?? getArenaForLevel(1);
 
     this.phase = 'takeoff';
     this.phaseBeforePause = 'takeoff';
@@ -336,7 +477,9 @@ export class SkyScramblerEngine {
     this.enemyTakeoffTriggered = false;
     this.playerTakeoffTriggered = false;
     this.countdownText = '3';
-    this.sceneBanner = `${this.difficulty.name.toUpperCase()} — ${this.difficulty.subtitle.toUpperCase()}`;
+    this.sceneBanner = this.activeLevel
+      ? `LVL ${this.activeLevel.id}: ${this.activeLevel.name.toUpperCase()} · ${arena.name.toUpperCase()}`
+      : `${this.difficulty.name.toUpperCase()} — ${this.difficulty.subtitle.toUpperCase()}`;
 
     const s = this.widthScale;
     this.playerX = Math.round(115 * s);
@@ -344,7 +487,21 @@ export class SkyScramblerEngine {
     this.playerVy = 0;
     this.playerAngle = 0;
     this.invulnTimer = 0;
+    this.maxHearts = 3;
     this.hearts = this.maxHearts;
+    this.tookDamageThisRun = false;
+    this.usedPowerUpThisRun = false;
+    this.peakSpeedMultiplier = 1;
+    this.noHitSeconds = 0;
+    this.coinsBeforeHit = 0;
+    this.dodgesWithoutPowerUp = 0;
+    this.noPowerUpSeconds = 0;
+    this.skinSurvivalSeconds.clear();
+    this.shieldActive = false;
+    this.activeTimers.clear();
+    this.missionValues.clear();
+    this.missionsCompletedThisRun = [];
+    this.levelCompletedThisRun = false;
 
     this.enemyX = Math.round(560 * s);
     this.enemyY = GROUND_Y - 38;
@@ -368,6 +525,9 @@ export class SkyScramblerEngine {
     this.missiles = [];
     this.birds = [];
     this.coins = [];
+    this.meteors = [];
+    this.lightningAlpha = 0;
+    this.lightningCooldown = this.randomRange(3.5, 6.5);
     this.coinCooldown = 1.6;
     this.birdCooldown = this.randomRange(this.difficulty.birdIntervalMin, this.difficulty.birdIntervalMax);
     this.particles = [];
@@ -392,10 +552,6 @@ export class SkyScramblerEngine {
     this.emitHud();
   }
 
-  /**
-   * Restores the plane mid-run after spending coins on the Game Over screen.
-   * Preserves score, survival timer, speed progression, and collected coins.
-   */
   public revive(): boolean {
     if (this.phase !== 'gameover' || this.hasRevivedThisRun) {
       return false;
@@ -419,7 +575,6 @@ export class SkyScramblerEngine {
     this.shakeTime = 0;
     this.shakeIntensity = 0;
 
-    // Clear active threats so player never takes instant unavoidable damage on revive
     this.missiles = [];
     this.birds = [];
     this.queuedShots = [];
@@ -501,8 +656,11 @@ export class SkyScramblerEngine {
     return this.phase;
   }
 
+  private isPowerUpActive(id: PowerUpId): boolean {
+    return (this.activeTimers.get(id) ?? 0) > 0;
+  }
+
   private update(dt: number): void {
-    // Single per-frame VAD sample feeds both flight physics and visual HUD meter identically
     const voice = voiceDetector.sample();
     this.lastVoiceLevel = voice.rawLevel;
     this.lastVoiceThreshold = voice.threshold;
@@ -517,7 +675,6 @@ export class SkyScramblerEngine {
       return;
     }
 
-    // Animations
     this.propTimer += dt;
     if (this.propTimer >= 0.06) {
       this.propTimer = 0;
@@ -535,6 +692,7 @@ export class SkyScramblerEngine {
 
     this.updateParticles(dt);
     this.updateFloatingTexts(dt);
+    this.updateArenaAtmosphere(dt);
 
     if (this.phase === 'takeoff') {
       this.updateTakeoff(dt);
@@ -545,9 +703,53 @@ export class SkyScramblerEngine {
     }
 
     this.hudEmitAccum += dt;
-    if (this.hudEmitAccum >= 0.033) {
+    if (this.hudEmitAccum >= 0.04) {
       this.hudEmitAccum = 0;
       this.emitHud();
+    }
+  }
+
+  private updateArenaAtmosphere(dt: number): void {
+    const arena = ARENAS_BY_ID[this.activeArenaId];
+    if (!arena) return;
+
+    if (arena.effect === 'storm') {
+      if (this.lightningAlpha > 0) {
+        this.lightningAlpha = Math.max(0, this.lightningAlpha - dt * 2.8);
+      }
+      this.lightningCooldown -= dt;
+      if (this.lightningCooldown <= 0) {
+        this.lightningAlpha = 0.28;
+        this.lightningCooldown = this.randomRange(4.0, 7.5);
+      }
+      for (const drop of this.rainDrops) {
+        drop.x -= drop.speed * 0.28 * dt;
+        drop.y += drop.speed * dt;
+        if (drop.y > GROUND_Y || drop.x < -10) {
+          drop.x = this.randomRange(0, this.stageWidth + 140);
+          drop.y = this.randomRange(-40, 0);
+        }
+      }
+    } else if (arena.effect === 'frontier') {
+      if (Math.random() < dt * 0.75) {
+        this.meteors.push({
+          x: this.randomRange(this.stageWidth * 0.35, this.stageWidth + 80),
+          y: this.randomRange(-20, 120),
+          vx: -this.randomRange(300, 480),
+          vy: this.randomRange(110, 190),
+          len: this.randomRange(28, 52),
+          life: 1.2,
+        });
+      }
+      for (let i = this.meteors.length - 1; i >= 0; i--) {
+        const m = this.meteors[i];
+        m.life -= dt;
+        m.x += m.vx * dt;
+        m.y += m.vy * dt;
+        if (m.life <= 0 || m.x < -60 || m.y > GROUND_Y) {
+          this.meteors.splice(i, 1);
+        }
+      }
     }
   }
 
@@ -603,9 +805,12 @@ export class SkyScramblerEngine {
     }
 
     if (this.takeoffElapsed >= 4.4) {
+      const arena = ARENAS_BY_ID[this.activeArenaId];
       this.phase = 'flight';
       this.countdownText = '';
-      this.sceneBanner = 'SURVIVE THE SKY!';
+      this.sceneBanner = this.activeLevel
+        ? `${arena.name.toUpperCase()} — LEVEL ${this.activeLevel.id}`
+        : 'SURVIVE THE SKY!';
       this.playerAngle = 0;
       this.enemyAngle = 0;
       this.campAnchorY = this.playerY;
@@ -617,7 +822,29 @@ export class SkyScramblerEngine {
   }
 
   private updateFlight(dt: number, voiceLift: number): void {
+    // Decrement timed power-ups
+    for (const [id, remaining] of this.activeTimers.entries()) {
+      const next = remaining - dt;
+      if (next <= 0) {
+        this.activeTimers.delete(id);
+      } else {
+        this.activeTimers.set(id, next);
+      }
+    }
+
+    const slowMoActive = this.isPowerUpActive('slow_motion');
+    const boostActive = this.isPowerUpActive('speed_boost');
+    const worldTimeScale = slowMoActive ? 0.58 : 1.0;
+    const worldDt = dt * worldTimeScale;
+
     this.survivalSeconds += dt;
+    if (!this.tookDamageThisRun) this.noHitSeconds += dt;
+    if (!this.usedPowerUpThisRun) this.noPowerUpSeconds += dt;
+    this.skinSurvivalSeconds.set(
+      this.skinId,
+      (this.skinSurvivalSeconds.get(this.skinId) ?? 0) + dt
+    );
+
     if (this.takeoffElapsed < 6.4) {
       this.takeoffElapsed += dt;
       if (this.takeoffElapsed >= 6.4) {
@@ -626,16 +853,17 @@ export class SkyScramblerEngine {
     }
 
     const speedMult = this.getSpeedMultiplier();
-    this.scrollWorld(dt, 230 * speedMult);
+    if (speedMult > this.peakSpeedMultiplier) {
+      this.peakSpeedMultiplier = speedMult;
+    }
 
-    // Score ticks upward from survival
-    this.score += dt * 16 * this.difficulty.scoreMultiplier;
+    this.scrollWorld(worldDt, 230 * speedMult * (boostActive ? 1.25 : 1));
+    this.score += dt * 16 * this.difficulty.scoreMultiplier * (boostActive ? 1.5 : 1);
 
     if (this.invulnTimer > 0) {
       this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     }
 
-    // Determine climb input (Voice + Keyboard/Touch always accessible)
     const manualClimb = this.keyClimb || this.pointerClimb;
     const effectiveLift = manualClimb
       ? 1.0
@@ -643,23 +871,21 @@ export class SkyScramblerEngine {
         ? voiceLift
         : 0;
 
-    // Fast-response flight physics:
-    // - Turnaround thrust assist arrests falling momentum within ~240ms when voice starts.
-    // - Releasing voice lets nose pitch over cleanly without sluggish upward float.
+    const agilityBoost = boostActive ? 1.28 : 1.0;
     let accelY = this.difficulty.gravity;
     if (effectiveLift > 0) {
       const turnaroundBoost = this.playerVy > 0 ? 2.85 : 1.0;
-      accelY -= this.difficulty.climbForce * effectiveLift * turnaroundBoost;
+      accelY -= this.difficulty.climbForce * agilityBoost * effectiveLift * turnaroundBoost;
     } else if (this.keyDive) {
-      accelY += this.difficulty.gravity * 0.9;
+      accelY += this.difficulty.gravity * 0.9 * agilityBoost;
     } else if (this.playerVy < 0) {
       accelY *= 1.45;
     }
 
     this.playerVy += accelY * dt;
     this.playerVy = Math.max(
-      -this.difficulty.maxClimbSpeed,
-      Math.min(this.difficulty.maxFallSpeed, this.playerVy)
+      -this.difficulty.maxClimbSpeed * agilityBoost,
+      Math.min(this.difficulty.maxFallSpeed * agilityBoost, this.playerVy)
     );
     this.playerY += this.playerVy * dt;
 
@@ -676,49 +902,151 @@ export class SkyScramblerEngine {
       }
     }
 
-    // Responsive visual pitch tracking vertical velocity
     const targetAngle = Math.max(-0.34, Math.min(0.34, (this.playerVy / 300) * 0.34));
     this.playerAngle += (targetAngle - this.playerAngle) * Math.min(1, dt * 15);
 
-    // Engine trail colored by active plane skin
-    if (effectiveLift > 0.2 && Math.random() < 0.45) {
-      const trailColor = PLANE_SKINS_BY_ID[this.skinId]?.trailColor ?? '#F8FAFC';
-      this.spawnParticle(this.playerX - 2, this.playerY + 18, -120 * speedMult, 10, 4, trailColor, 0.3);
+    if ((effectiveLift > 0.2 || boostActive) && Math.random() < (boostActive ? 0.85 : 0.45)) {
+      const trailColor = boostActive
+        ? '#F97316'
+        : PLANE_SKINS_BY_ID[this.skinId]?.trailColor ?? '#F8FAFC';
+      this.spawnParticle(
+        this.playerX - 2,
+        this.playerY + 18,
+        -120 * speedMult * (boostActive ? 1.5 : 1),
+        10,
+        boostActive ? 6 : 4,
+        trailColor,
+        0.3
+      );
     }
 
-    this.updateEnemy(dt, speedMult);
-    this.updateMissiles(dt, speedMult);
-    this.updateBirds(dt, speedMult);
-    this.updateCoins(dt, speedMult);
+    this.updateEnemy(worldDt, speedMult);
+    this.updateMissiles(worldDt, speedMult);
+    this.updateBirds(worldDt, speedMult);
+    this.updateCoins(worldDt, speedMult);
 
     if (this.invulnTimer <= 0) {
       this.checkCollisions();
     }
+
+    this.evaluateMissions(dt);
+  }
+
+  private evaluateMissions(dt: number): void {
+    if (!this.activeLevel) return;
+    this.missionSyncAccum += dt;
+    const shouldPersist = this.missionSyncAccum >= 0.75;
+    if (shouldPersist) {
+      this.missionSyncAccum = 0;
+    }
+
+    for (const mission of this.activeLevel.missions) {
+      if (this.completedMissionIds.has(mission.id)) {
+        this.missionValues.set(mission.id, mission.target);
+        continue;
+      }
+
+      let current = 0;
+      switch (mission.type) {
+        case 'survive_seconds':
+          current = Math.floor(this.survivalSeconds);
+          break;
+        case 'collect_coins':
+          current = this.runCoins;
+          break;
+        case 'dodge_missiles':
+          current = this.missilesDodged;
+          break;
+        case 'reach_score':
+          current = Math.floor(this.score);
+          break;
+        case 'no_hit_survive':
+          current = Math.floor(this.noHitSeconds);
+          break;
+        case 'coins_no_hit':
+          current = this.coinsBeforeHit;
+          break;
+        case 'reach_speed':
+          current = Number(this.peakSpeedMultiplier.toFixed(2));
+          break;
+        case 'no_powerup_survive':
+          current = Math.floor(this.noPowerUpSeconds);
+          break;
+        case 'dodge_no_powerup':
+          current = this.dodgesWithoutPowerUp;
+          break;
+        case 'use_skin_survive':
+          current = Math.floor(this.skinSurvivalSeconds.get(mission.requiredSkin ?? 'classic') ?? 0);
+          break;
+      }
+
+      const clamped = Math.min(mission.target, current);
+      this.missionValues.set(mission.id, clamped);
+
+      if (current >= mission.target) {
+        this.completedMissionIds.add(mission.id);
+        const res = this.callbacks.onMissionCompleted?.(this.activeLevel.id, mission);
+        if (res?.newlyCompleted) {
+          this.missionsCompletedThisRun.push({
+            id: mission.id,
+            title: mission.title,
+            rewardCoins: mission.rewardCoins,
+            rewardXp: mission.rewardXp,
+          });
+          this.floatingTexts.push({
+            x: this.stageWidth / 2,
+            y: 92,
+            text: `✓ ${mission.title}`,
+            color: '#34D399',
+            life: 1.5,
+          });
+          if (res.levelCompletedNow) {
+            this.levelCompletedThisRun = true;
+            this.sceneBanner = `LEVEL ${this.activeLevel.id} COMPLETE!`;
+            this.takeoffElapsed = 4.5;
+            soundEngine.playSfx('levelComplete');
+          } else {
+            soundEngine.playSfx('missionComplete');
+          }
+          this.emitHud();
+        }
+      } else if (shouldPersist && clamped > 0) {
+        this.callbacks.onMissionProgress?.(mission.id, clamped);
+      }
+    }
   }
 
   private updateEnemy(dt: number, speedMult: number): void {
-    const distFromAnchor = Math.abs(this.playerY - this.campAnchorY);
-    if (distFromAnchor < 34) {
-      const groundPenalty = this.playerY >= GROUND_Y - 54 ? 1.5 : 1.0;
-      this.campTimer += dt * groundPenalty;
+    const invisible = this.isPowerUpActive('invisibility');
+    const levelAgg = this.activeLevel ? this.activeLevel.enemyAggressionBoost : 0;
+
+    if (invisible) {
+      this.lockOnActive = false;
+      this.telegraphTimer = 0;
+      this.enemyManeuver = 'reposition';
     } else {
-      this.campAnchorY += (this.playerY - this.campAnchorY) * Math.min(1, dt * 6);
-      this.campTimer = Math.max(0, this.campTimer - dt * 2.1);
+      const distFromAnchor = Math.abs(this.playerY - this.campAnchorY);
+      if (distFromAnchor < 34) {
+        const groundPenalty = this.playerY >= GROUND_Y - 54 ? 1.5 : 1.0;
+        this.campTimer += dt * groundPenalty;
+      } else {
+        this.campAnchorY += (this.playerY - this.campAnchorY) * Math.min(1, dt * 6);
+        this.campTimer = Math.max(0, this.campTimer - dt * 2.1);
+      }
+
+      const wasLocked = this.lockOnActive;
+      this.lockOnActive = this.campTimer >= this.difficulty.campThresholdSec;
+      if (this.lockOnActive && !wasLocked) {
+        soundEngine.playSfx('warning');
+      }
     }
 
-    const wasLocked = this.lockOnActive;
-    this.lockOnActive = this.campTimer >= this.difficulty.campThresholdSec;
-    if (this.lockOnActive && !wasLocked) {
-      soundEngine.playSfx('warning');
-    }
-
-    // Coordinated pacing escalation tied smoothly to speedMultiplier
-    const aggression = Math.min(1.32, 0.72 + speedMult * 0.28);
+    const aggression = Math.min(1.42, 0.72 + speedMult * 0.28 + levelAgg * 0.5);
 
     this.enemyManeuverTimer -= dt;
     if (this.lockOnActive) {
       this.enemyManeuver = 'close';
-    } else if (this.enemyManeuverTimer <= 0) {
+    } else if (!invisible && this.enemyManeuverTimer <= 0) {
       const roll = Math.random();
       if (roll < 0.42) {
         this.enemyManeuver = 'stalk';
@@ -747,9 +1075,11 @@ export class SkyScramblerEngine {
     let desiredX = baseEnemyX;
     let desiredY = playerFutureY;
 
-    if (this.enemyManeuver === 'close') {
-      const closeX = Math.max(minEnemyX, this.playerX + Math.round(315 * s));
-      desiredX = closeX;
+    if (invisible) {
+      desiredX = maxEnemyX - 24;
+      desiredY = 140 + Math.sin(this.survivalSeconds * 1.6) * 80;
+    } else if (this.enemyManeuver === 'close') {
+      desiredX = Math.max(minEnemyX, this.playerX + Math.round(315 * s));
       desiredY = this.playerY;
     } else if (this.enemyManeuver === 'swoop') {
       desiredX = Math.max(minEnemyX + Math.round(40 * s), baseEnemyX - Math.round(115 * s));
@@ -783,7 +1113,7 @@ export class SkyScramblerEngine {
     const dyToPlayer = this.playerY - this.enemyY;
     const aimAngle = Math.max(-0.26, Math.min(0.26, Math.atan2(dyToPlayer, dxToPlayer) * -0.75));
     const bankAngle = Math.max(-0.18, Math.min(0.18, (this.enemyVy / 280) * 0.18));
-    const targetAngle = aimAngle * 0.65 + bankAngle * 0.35;
+    const targetAngle = invisible ? bankAngle : aimAngle * 0.65 + bankAngle * 0.35;
     this.enemyAngle += (targetAngle - this.enemyAngle) * Math.min(1, dt * 7);
 
     const boosting = this.lockOnActive || this.enemyVx < -35 || Math.abs(this.enemyVy) > 105;
@@ -799,6 +1129,8 @@ export class SkyScramblerEngine {
       );
     }
 
+    if (invisible) return;
+
     for (let i = this.queuedShots.length - 1; i >= 0; i--) {
       this.queuedShots[i].delay -= dt;
       if (this.queuedShots[i].delay <= 0) {
@@ -812,7 +1144,7 @@ export class SkyScramblerEngine {
       this.telegraphTargetY = this.computePredictedPlayerY(1.0, speedMult);
       if (this.telegraphTimer <= 0) {
         this.executeStrategicAttack(speedMult);
-        const intervalScale = 1 / Math.min(1.24, 0.72 + speedMult * 0.28);
+        const intervalScale = 1 / Math.min(1.34, 0.72 + speedMult * 0.28 + levelAgg * 0.4);
         const rawMin = this.difficulty.missileIntervalMin * intervalScale;
         const rawMax = this.difficulty.missileIntervalMax * intervalScale;
         const comboRecovery = this.queuedShots.length > 0 ? 0.38 : 0;
@@ -944,32 +1276,36 @@ export class SkyScramblerEngine {
   }
 
   private updateMissiles(dt: number, worldSpeedMult: number): void {
+    const empActive = this.isPowerUpActive('missile_protection');
+    const empScale = empActive ? 0.55 : 1.0;
+
     for (let i = this.missiles.length - 1; i >= 0; i--) {
       const m = this.missiles[i];
-      m.age += dt;
+      m.age += dt * empScale;
 
       if (m.kind === 'wave') {
-        m.x += m.vx * dt;
+        m.x += m.vx * dt * empScale;
         m.y = m.baseY + Math.sin(m.age * 4.5) * 52;
       } else if (m.kind === 'seeker') {
-        if (m.age < 1.2 && m.x > this.playerX + 75) {
+        if (!empActive && !this.isPowerUpActive('invisibility') && m.age < 1.2 && m.x > this.playerX + 75) {
           const desiredVy = (this.playerY + 14 - m.y) * 1.45;
           const maxTurn = 145 * Math.min(1.25, worldSpeedMult);
           const clampedVy = Math.max(-maxTurn, Math.min(maxTurn, desiredVy));
           m.vy += (clampedVy - m.vy) * Math.min(1, dt * 3.1);
         }
-        m.x += m.vx * dt;
-        m.y += m.vy * dt;
+        m.x += m.vx * dt * empScale;
+        m.y += m.vy * dt * empScale;
       } else {
-        m.x += m.vx * dt;
-        m.y += m.vy * dt;
+        m.x += m.vx * dt * empScale;
+        m.y += m.vy * dt * empScale;
       }
 
       m.y = Math.max(24, Math.min(GROUND_Y - 24, m.y));
 
       if (Math.random() < 0.65) {
-        const trailColor =
-          m.kind === 'wave' || m.kind === 'seeker'
+        const trailColor = empActive
+          ? '#10B981'
+          : m.kind === 'wave' || m.kind === 'seeker'
             ? '#38BDF8'
             : m.kind === 'predictive'
               ? '#FACC15'
@@ -980,6 +1316,9 @@ export class SkyScramblerEngine {
       if (!m.passedPlayer && m.x + 36 < this.playerX) {
         m.passedPlayer = true;
         this.missilesDodged++;
+        if (!this.usedPowerUpThisRun) {
+          this.dodgesWithoutPowerUp++;
+        }
         const bonus = Math.round(25 * this.difficulty.scoreMultiplier);
         this.score += bonus;
         this.floatingTexts.push({
@@ -1001,6 +1340,7 @@ export class SkyScramblerEngine {
   }
 
   private updateBirds(dt: number, speedMult: number): void {
+    const hazardBoost = this.activeLevel ? this.activeLevel.hazardDensityBoost : 0;
     this.birdCooldown -= dt;
     if (this.birdCooldown <= 0) {
       const birdY = this.randomRange(68, GROUND_Y - 82);
@@ -1016,7 +1356,7 @@ export class SkyScramblerEngine {
         wingUp: true,
       });
       soundEngine.playSfx('bird');
-      const cadenceDiv = Math.min(1.25, 0.8 + speedMult * 0.2);
+      const cadenceDiv = Math.min(1.42, 0.8 + speedMult * 0.2 + hazardBoost * 0.6);
       this.birdCooldown =
         this.randomRange(this.difficulty.birdIntervalMin, this.difficulty.birdIntervalMax) / cadenceDiv;
     }
@@ -1052,7 +1392,7 @@ export class SkyScramblerEngine {
     const startX = this.stageWidth + 32;
     const baseY = this.randomRange(68, GROUND_Y - 76);
     const speed = (175 + 45 * speedMult) * (0.78 + 0.22 * this.widthScale);
-    const count = Math.random() < 0.38 ? 3 : Math.random() < 0.65 ? 2 : 1;
+    const count = Math.random() < 0.42 ? 3 : Math.random() < 0.68 ? 2 : 1;
     const arcStep = Math.random() < 0.5 ? -24 : 24;
 
     for (let i = 0; i < count; i++) {
@@ -1080,7 +1420,10 @@ export class SkyScramblerEngine {
       this.coinCooldown = this.randomRange(this.difficulty.coinIntervalMin, this.difficulty.coinIntervalMax);
     }
 
-    // Generous pickup hitbox matching plane sprite
+    const magnetActive = this.isPowerUpActive('coin_magnet');
+    const playerCenterX = this.playerX + 27;
+    const playerCenterY = this.playerY + 16;
+
     const px = this.playerX + 4;
     const py = this.playerY + 2;
     const pw = 46;
@@ -1089,8 +1432,25 @@ export class SkyScramblerEngine {
     for (let i = this.coins.length - 1; i >= 0; i--) {
       const c = this.coins[i];
       c.age += dt;
-      c.x -= c.speed * dt;
-      c.y = c.baseY + Math.sin(c.age * 4.2) * 8;
+
+      if (magnetActive) {
+        const dx = playerCenterX - (c.x + 12);
+        const dy = playerCenterY - (c.y + 12);
+        const dist = Math.hypot(dx, dy);
+        if (dist < 210 && dist > 1) {
+          const pull = 440 * dt;
+          c.x += (dx / dist) * pull;
+          c.baseY += (dy / dist) * pull;
+          c.y = c.baseY;
+        } else {
+          c.x -= c.speed * dt;
+          c.y = c.baseY + Math.sin(c.age * 4.2) * 8;
+        }
+      } else {
+        c.x -= c.speed * dt;
+        c.y = c.baseY + Math.sin(c.age * 4.2) * 8;
+      }
+
       c.spinTimer += dt;
       if (c.spinTimer >= 0.11) {
         c.spinTimer = 0;
@@ -1101,8 +1461,11 @@ export class SkyScramblerEngine {
         c.collected = true;
         this.coins.splice(i, 1);
         this.runCoins += ECONOMY_CONFIG.coinValue;
+        if (!this.tookDamageThisRun) {
+          this.coinsBeforeHit += ECONOMY_CONFIG.coinValue;
+        }
         this.score += ECONOMY_CONFIG.coinBonusScore;
-        this.onCoinCollected?.(ECONOMY_CONFIG.coinValue);
+        this.callbacks.onCoinCollected?.(ECONOMY_CONFIG.coinValue);
         soundEngine.playSfx('coin');
         this.spawnBurst(c.x + 12, c.y + 12, 10, ['#FACC15', '#FEF08A', '#FFFFFF', '#F59E0B']);
         this.floatingTexts.push({
@@ -1147,7 +1510,27 @@ export class SkyScramblerEngine {
   }
 
   private handleDamage(impactX: number, impactY: number, label: string): void {
+    if (this.shieldActive) {
+      this.shieldActive = false;
+      this.invulnTimer = 1.2;
+      this.shakeTime = 0.22;
+      this.shakeIntensity = 6;
+      this.spawnBurst(impactX, impactY, 20, ['#22D3EE', '#A5F3FC', '#FFFFFF']);
+      this.floatingTexts.push({
+        x: this.playerX + 20,
+        y: this.playerY - 14,
+        text: 'SHIELD BLOCKED!',
+        color: '#22D3EE',
+        life: 1.0,
+      });
+      soundEngine.playSfx('powerUp');
+      this.emitHud();
+      return;
+    }
+
     this.hearts = Math.max(0, this.hearts - 1);
+    this.tookDamageThisRun = true;
+    this.noHitSeconds = 0;
     this.shakeTime = 0.35;
     this.shakeIntensity = 9;
     this.spawnBurst(impactX, impactY, 18, ['#EF4444', '#F97316', '#FACC15', '#FFFFFF']);
@@ -1230,6 +1613,7 @@ export class SkyScramblerEngine {
     this.phase = 'gameover';
     const finalScore = Math.round(this.score);
     this.isNewRecord = saveHighScore(this.difficulty.id, finalScore);
+    this.callbacks.onRunFinished?.(finalScore, this.survivalSeconds);
     if (this.isNewRecord) {
       this.highScore = finalScore;
       soundEngine.playSfx('highScore');
@@ -1304,7 +1688,8 @@ export class SkyScramblerEngine {
   private render(): void {
     const ctx = this.ctx;
     const isDark = this.theme === 'dark';
-    const skyPalette = getDynamicSkyPalette(this.theme, this.survivalSeconds);
+    const arena = ARENAS_BY_ID[this.activeArenaId] ?? ARENAS_BY_ID.training;
+    const skyPalette = getDynamicSkyPalette(this.theme, this.survivalSeconds, this.activeArenaId);
 
     ctx.save();
     ctx.imageSmoothingEnabled = false;
@@ -1315,10 +1700,10 @@ export class SkyScramblerEngine {
       ctx.translate(sx, sy);
     }
 
-    // 1. Dynamic Sky Gradient Bands
+    // 1. Dynamic Arena Sky Bands
     this.renderSky(ctx, skyPalette);
 
-    // 2. Stars, Sun/Moon & Clouds
+    // 2. Stars, Sun, Meteors & Clouds
     if (skyPalette.starAlpha > 0.05) {
       for (const s of this.stars) {
         if (s.x > this.stageWidth) continue;
@@ -1328,23 +1713,46 @@ export class SkyScramblerEngine {
       }
     }
 
+    if (arena.effect === 'frontier') {
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.72)';
+      ctx.lineWidth = 2;
+      for (const m of this.meteors) {
+        ctx.beginPath();
+        ctx.moveTo(m.x, m.y);
+        ctx.lineTo(m.x + m.len, m.y - m.len * 0.35);
+        ctx.stroke();
+      }
+    }
+
     if (skyPalette.sunAlpha > 0.05) {
       const sunX = this.stageWidth - 170;
       ctx.save();
       ctx.globalAlpha = skyPalette.sunAlpha;
-      ctx.fillStyle = '#FDE047';
+      ctx.fillStyle = arena.effect === 'neon_grid' ? '#EC4899' : '#FDE047';
       ctx.fillRect(sunX, 44, 48, 48);
-      ctx.fillStyle = '#FEF08A';
+      ctx.fillStyle = arena.effect === 'neon_grid' ? '#FDE047' : '#FEF08A';
       ctx.fillRect(sunX + 6, 50, 36, 36);
       ctx.restore();
     }
 
     for (const c of this.clouds) {
-      drawCloudSprite(ctx, c.x, c.y, c.scale, isDark || skyPalette.darknessProgress > 0.45);
+      drawCloudSprite(ctx, c.x, c.y, c.scale, isDark || skyPalette.darknessProgress > 0.45 || arena.effect === 'storm');
     }
 
-    // 3. Distant Pixel Mountains & Ground Runway
-    this.renderTerrain(ctx, skyPalette);
+    // 3. Distant Pixel Hills, Arena Horizon Grid & Runway
+    this.renderTerrain(ctx, skyPalette, arena.effect === 'neon_grid');
+
+    // Arena Storm rain streaks
+    if (arena.effect === 'storm') {
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
+      ctx.lineWidth = 1.5;
+      for (const d of this.rainDrops) {
+        ctx.beginPath();
+        ctx.moveTo(d.x, d.y);
+        ctx.lineTo(d.x - 5, d.y + 14);
+        ctx.stroke();
+      }
+    }
 
     // 4. Hangar on runway
     if (this.phase === 'takeoff' || this.survivalSeconds < 3) {
@@ -1372,8 +1780,8 @@ export class SkyScramblerEngine {
       drawMissileSprite(ctx, m.x, m.y, 3, m.kind, angle);
     }
 
-    // 8. Enemy Jet + Targeting Sightline & Telegraph Warning Beacon
-    if (this.phase === 'flight' && (this.telegraphTimer > 0 || this.lockOnActive)) {
+    // 8. Enemy Jet + Targeting Sightline
+    if (this.phase === 'flight' && !this.isPowerUpActive('invisibility') && (this.telegraphTimer > 0 || this.lockOnActive)) {
       const sightY = this.telegraphTimer > 0 ? this.telegraphTargetY : this.playerY + 16;
       const flash = Math.floor(this.survivalSeconds * 16) % 2 === 0;
       ctx.save();
@@ -1408,7 +1816,7 @@ export class SkyScramblerEngine {
     }
 
     drawEnemySprite(ctx, this.enemyX, this.enemyY, 3, this.enemyBurnerFrame, this.enemyAngle);
-    if (this.telegraphTimer > 0 && this.phase === 'flight') {
+    if (this.telegraphTimer > 0 && this.phase === 'flight' && !this.isPowerUpActive('invisibility')) {
       const flash = Math.floor(this.telegraphTimer * 18) % 2 === 0;
       ctx.fillStyle = flash ? '#EF4444' : '#FACC15';
       ctx.fillRect(Math.round(this.enemyX - 18), Math.round(this.enemyY + 12), 14, 14);
@@ -1418,22 +1826,38 @@ export class SkyScramblerEngine {
       ctx.fillText('!', Math.round(this.enemyX - 11), Math.round(this.enemyY + 23));
     }
 
-    // 9. Player Plane with Equipped Skin
+    // 9. Player Plane + Power-Up Auras
     const showPlayer =
       !this.crashHitGround &&
       (this.invulnTimer <= 0 || Math.floor(this.invulnTimer * 16) % 2 === 0);
     if (showPlayer) {
+      ctx.save();
+      if (this.isPowerUpActive('invisibility')) {
+        ctx.globalAlpha = 0.48;
+      }
       drawPlayerSprite(ctx, this.playerX, this.playerY, 3, this.propFrame, this.playerAngle, this.skinId);
-      if (this.invulnTimer > 0) {
+      ctx.restore();
+
+      if (this.shieldActive || this.invulnTimer > 0) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+        ctx.strokeStyle = this.shieldActive ? '#22D3EE' : 'rgba(56, 189, 248, 0.72)';
+        ctx.lineWidth = this.shieldActive ? 3 : 2;
+        ctx.strokeRect(Math.round(this.playerX - 5), Math.round(this.playerY - 5), 64, 43);
+        ctx.restore();
+      }
+      if (this.isPowerUpActive('coin_magnet')) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.52)';
         ctx.lineWidth = 2;
-        ctx.strokeRect(Math.round(this.playerX - 4), Math.round(this.playerY - 4), 62, 41);
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(this.playerX + 27, this.playerY + 16, 46, 0, Math.PI * 2);
+        ctx.stroke();
         ctx.restore();
       }
     }
 
-    // 10. Particles & Floating Score Popups
+    // 10. Particles & Floating Texts
     for (const p of this.particles) {
       ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
       ctx.fillStyle = p.color;
@@ -1452,7 +1876,16 @@ export class SkyScramblerEngine {
     }
     ctx.globalAlpha = 1;
 
-    // 11. Scene 1 / Transition Banner Overlay inside canvas
+    // Subtle atmospheric overlays (lightning flash / slow-mo tint)
+    if (this.lightningAlpha > 0.01) {
+      ctx.fillStyle = `rgba(224, 242, 254, ${this.lightningAlpha.toFixed(2)})`;
+      ctx.fillRect(0, 0, this.stageWidth, STAGE_HEIGHT);
+    } else if (this.isPowerUpActive('slow_motion')) {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.09)';
+      ctx.fillRect(0, 0, this.stageWidth, STAGE_HEIGHT);
+    }
+
+    // 11. Scene Banner
     if (this.countdownText || this.sceneBanner) {
       this.renderCanvasBanner(ctx, isDark);
     }
@@ -1469,7 +1902,7 @@ export class SkyScramblerEngine {
     }
   }
 
-  private renderTerrain(ctx: CanvasRenderingContext2D, palette: SkyPaletteFrame): void {
+  private renderTerrain(ctx: CanvasRenderingContext2D, palette: SkyPaletteFrame, neonGrid: boolean): void {
     const hillOffset = Math.floor((this.scrollX * 0.35) % 240);
     ctx.fillStyle = palette.hillsColor;
     for (let x = -240; x < this.stageWidth + 240; x += 240) {
@@ -1477,6 +1910,17 @@ export class SkyScramblerEngine {
       ctx.fillRect(bx + 20, GROUND_Y - 36, 120, 36);
       ctx.fillRect(bx + 44, GROUND_Y - 56, 72, 20);
       ctx.fillRect(bx + 150, GROUND_Y - 26, 80, 26);
+    }
+
+    if (neonGrid) {
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.35)';
+      ctx.lineWidth = 1;
+      for (let y = GROUND_Y + 6; y < STAGE_HEIGHT; y += 12) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(this.stageWidth, y);
+        ctx.stroke();
+      }
     }
 
     ctx.fillStyle = palette.grassBase;
@@ -1519,25 +1963,44 @@ export class SkyScramblerEngine {
     }
 
     if (this.sceneBanner) {
-      const boxW = Math.min(this.stageWidth - 32, Math.min(540, this.sceneBanner.length * 14 + 48));
+      const boxW = Math.min(this.stageWidth - 24, Math.max(260, Math.min(620, this.sceneBanner.length * 11 + 48)));
       const boxX = (this.stageWidth - boxW) / 2;
-      const boxY = this.countdownText ? 156 : 92;
+      const boxY = this.countdownText ? 156 : 84;
 
-      ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.92)';
+      ctx.fillStyle = isDark ? 'rgba(15, 23, 42, 0.9)' : 'rgba(255, 255, 255, 0.94)';
       ctx.fillRect(boxX, boxY, boxW, 38);
       ctx.strokeStyle = isDark ? '#38BDF8' : '#0F172A';
       ctx.lineWidth = 3;
       ctx.strokeRect(boxX, boxY, boxW, 38);
 
-      ctx.font = 'bold 18px "Pixelify Sans", monospace';
+      ctx.font = 'bold 16px "Pixelify Sans", monospace';
       ctx.fillStyle = isDark ? '#F8FAFC' : '#0F172A';
-      ctx.fillText(this.sceneBanner, centerX, boxY + 25);
+      ctx.fillText(this.sceneBanner, centerX, boxY + 24);
     }
     ctx.restore();
   }
 
   private emitHud(): void {
-    this.onHudUpdate({
+    const activePowerUps: ActivePowerUpStatus[] = [];
+    if (this.shieldActive) {
+      activePowerUps.push({ id: 'shield', remainingSec: 1 });
+    }
+    for (const [id, remainingSec] of this.activeTimers.entries()) {
+      if (remainingSec > 0) {
+        activePowerUps.push({ id, remainingSec: Number(remainingSec.toFixed(1)) });
+      }
+    }
+
+    const missionStatuses: MissionRuntimeStatus[] = this.activeLevel
+      ? this.activeLevel.missions.map((m) => ({
+          id: m.id,
+          current: this.missionValues.get(m.id) ?? 0,
+          target: m.target,
+          completed: this.completedMissionIds.has(m.id),
+        }))
+      : [];
+
+    this.callbacks.onHudUpdate({
       phase: this.phase,
       countdownText: this.countdownText,
       sceneBanner: this.sceneBanner,
@@ -1556,6 +2019,13 @@ export class SkyScramblerEngine {
       warningActive: this.telegraphTimer > 0,
       crashMessage: this.crashMessage,
       isNewRecord: this.isNewRecord,
+      activeLevelId: this.activeLevel?.id ?? null,
+      activeArenaId: this.activeArenaId,
+      activePowerUps,
+      shieldActive: this.shieldActive,
+      missionStatuses,
+      levelCompletedThisRun: this.levelCompletedThisRun,
+      missionsCompletedThisRun: [...this.missionsCompletedThisRun],
     });
   }
 

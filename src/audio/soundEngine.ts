@@ -18,6 +18,9 @@ export type SfxName =
   | 'coin'
   | 'revive'
   | 'purchase'
+  | 'missionComplete'
+  | 'levelComplete'
+  | 'powerUp'
   | 'click';
 
 const AUDIO_STORAGE_KEY = 'skyscrambler_audio';
@@ -353,6 +356,28 @@ class ArcadeSoundEngine {
         this.playTone(587.33, 587.33, 0.07, 'triangle', 0.18, 0);
         this.playTone(783.99, 783.99, 0.07, 'triangle', 0.18, 0.07);
         this.playTone(1174.66, 1174.66, 0.18, 'square', 0.16, 0.14);
+        break;
+
+      case 'missionComplete':
+        if (!this.canPlay(name, 250)) return;
+        this.playTone(659.25, 659.25, 0.08, 'square', 0.15, 0);
+        this.playTone(880, 880, 0.09, 'square', 0.16, 0.08);
+        this.playTone(1318.51, 1318.51, 0.2, 'triangle', 0.2, 0.17);
+        break;
+
+      case 'levelComplete':
+        if (!this.canPlay(name, 500)) return;
+        this.playTone(523.25, 523.25, 0.09, 'square', 0.16, 0);
+        this.playTone(659.25, 659.25, 0.09, 'square', 0.16, 0.09);
+        this.playTone(783.99, 783.99, 0.09, 'square', 0.18, 0.18);
+        this.playTone(1046.5, 1046.5, 0.14, 'square', 0.2, 0.27);
+        this.playTone(1318.51, 1318.51, 0.3, 'triangle', 0.22, 0.42);
+        break;
+
+      case 'powerUp':
+        if (!this.canPlay(name, 160)) return;
+        this.playTone(440, 880, 0.12, 'triangle', 0.18, 0);
+        this.playTone(659.25, 1318.51, 0.16, 'square', 0.14, 0.07);
         break;
     }
   }

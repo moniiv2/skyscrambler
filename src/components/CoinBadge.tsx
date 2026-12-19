@@ -1,4 +1,5 @@
 import React from 'react';
+import { Zap } from 'lucide-react';
 
 interface PixelCoinIconProps {
   size?: number;
@@ -46,6 +47,36 @@ export const CoinBadge: React.FC<CoinBadgeProps> = ({
       <PixelCoinIcon size={size === 'sm' ? 16 : 18} />
       {label && <span className="font-sans font-medium text-slate-600 dark:text-slate-400">{label}</span>}
       <span>{coins}</span>
+    </div>
+  );
+};
+
+interface XpBadgeProps {
+  xp: number;
+  label?: string;
+  size?: 'sm' | 'md';
+  className?: string;
+}
+
+export const XpBadge: React.FC<XpBadgeProps> = ({
+  xp,
+  label,
+  size = 'md',
+  className = '',
+}) => {
+  return (
+    <div
+      className={`inline-flex items-center gap-1 font-mono-tabular font-bold ${
+        size === 'sm' ? 'text-xs' : 'text-sm'
+      } text-violet-700 dark:text-violet-300 ${className}`}
+    >
+      <Zap
+        className={`${size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} fill-violet-500 text-violet-900 dark:text-violet-200 shrink-0`}
+        aria-hidden="true"
+      />
+      {label && <span className="font-sans font-medium text-slate-600 dark:text-slate-400">{label}</span>}
+      <span>{xp}</span>
+      <span className="text-[10px] uppercase tracking-wide opacity-80">XP</span>
     </div>
   );
 };
